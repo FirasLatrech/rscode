@@ -20,6 +20,7 @@ use crate::dialog;
 use crate::file_dialog::FileDialog;
 use crate::quick_input::{Entry, Item, Kind, QuickInput, path_label};
 use crate::{WindowRequest, open_window_or_log};
+use crate::workbench_root::WorkbenchWindow;
 
 /// `IWorkspaceFolderCreationData`: a folder and the name it shows under.
 pub type FolderToAdd = (WorkspaceFolder, Option<String>);
@@ -448,7 +449,7 @@ impl Workbench {
     /// written over.
     fn is_valid_target_workspace_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let this = window.window_handle().window_id();
-        let open_elsewhere = cx.windows().into_iter().filter(|handle| handle.window_id() != this).filter_map(|handle| handle.downcast::<Workbench>()).any(|handle| {
+        let open_elsewhere = cx.windows().into_iter().filter(|handle| handle.window_id() != this).filter_map(WorkbenchWindow::from_any).any(|handle| {
             handle.read(cx).is_ok_and(|workbench| workbench.workspace().and_then(|workspace| workspace.file.as_deref()).is_some_and(|file| same_path(file, path)))
         });
         if open_elsewhere {

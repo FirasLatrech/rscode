@@ -6,8 +6,8 @@ use serde_json::json;
 use super::{copied_template, copy_flags, name_index};
 use crate::WindowRequest;
 use crate::user_data_profile::UserDataProfilesService;
-use crate::workbench::Workbench;
 use crate::workbench::user_data_profile::tests::{open_window, profile_names, profiles_service};
+use crate::workbench_root::workbench_windows;
 
 #[test]
 fn a_template_copies_what_it_has_and_a_profile_everything() {
@@ -45,7 +45,7 @@ fn preview_opens_a_window_on_a_transient_profile_that_goes_with_it(cx: &mut Test
     })
     .unwrap();
     cx.run_until_parked();
-    let preview_window = cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).find(|handle| *handle != main)).expect("the preview window");
+    let preview_window = cx.update(|cx| workbench_windows(cx).into_iter().find(|handle| *handle != main)).expect("the preview window");
     let current = preview_window.read_with(cx, |workbench, _| workbench.user_data_profiles.state.as_ref().unwrap().current.clone()).unwrap();
     assert!(current.is_transient && current.name == "Trial", "{current:?}");
     assert_eq!(profile_names(main, cx), ["Default", "Trial"]);

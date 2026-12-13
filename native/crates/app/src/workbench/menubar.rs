@@ -9,6 +9,8 @@ pub(super) use focus::{MenubarFocus, MenubarState, mnemonic, underlined_mnemonic
 
 use std::collections::BTreeMap;
 
+use crate::workbench_root::WorkbenchWindow;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -124,8 +126,8 @@ fn dock_menu() -> Vec<MenuItem> {
 /// The window menu actions go to: the active workbench or editor window, else the frontmost workbench window, else
 /// any (a platform without a window stack).
 fn menu_window(cx: &App) -> Option<AnyWindowHandle> {
-    let ours = |window: &AnyWindowHandle| window.downcast::<Workbench>().is_some() || window.downcast::<AuxiliaryWindow>().is_some();
-    let frontmost = || cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find(|window| window.downcast::<Workbench>().is_some());
+    let ours = |window: &AnyWindowHandle| WorkbenchWindow::from_any(*window).is_some() || window.downcast::<AuxiliaryWindow>().is_some();
+    let frontmost = || cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find(|window| WorkbenchWindow::from_any(*window).is_some());
     cx.active_window().filter(ours).or_else(frontmost)
 }
 

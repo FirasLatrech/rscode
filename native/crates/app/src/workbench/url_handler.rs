@@ -15,6 +15,7 @@ use crate::commands::Outcome;
 use crate::dialog;
 use crate::quick_input::path_label;
 use crate::uri::Uri;
+use crate::workbench_root::WorkbenchWindow;
 
 /// extensionUrlHandler.ts `USER_TRUSTED_EXTENSIONS_STORAGE_KEY`, in the profile storage.
 const CONFIRMED_EXTENSIONS_KEY: &str = "extensionUrlHandler.confirmedExtensions";
@@ -102,7 +103,7 @@ pub(crate) fn open_system_urls(urls: Vec<String>, cx: &mut gpui::App) {
 /// window, a new one opens with it.
 pub(crate) fn open_system_url(url: String, cx: &mut gpui::App) {
     // The stack is ordered front to back but can be empty (no window ordered in yet): any window then.
-    let last_active = cx.window_stack().unwrap_or_default().into_iter().chain(cx.windows()).find_map(|window| window.downcast::<Workbench>());
+    let last_active = cx.window_stack().unwrap_or_default().into_iter().chain(cx.windows()).find_map(WorkbenchWindow::from_any);
     match last_active {
         Some(handle) => drop(handle.update(cx, |workbench, window, cx| {
             window.activate_window();
@@ -282,6 +283,7 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workbench_root::all_projects;
 
     fn url_path(path: &std::path::Path) -> String {
         Uri::file(&path.to_string_lossy()).path
@@ -337,7 +339,7 @@ mod tests {
         let url = Uri::file(&workspace_file.to_string_lossy()).to_string(false);
         cx.cx.update(|cx| open_system_urls(vec![url], cx));
         cx.run_until_parked();
-        let windows: Vec<gpui::Entity<Workbench>> = cx.cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.entity(cx).ok()).collect());
+        let windows: Vec<gpui::Entity<Workbench>> = cx.cx.update(|cx| all_projects(cx));
         let opened: Vec<Vec<PathBuf>> = windows.iter().filter(|other| **other != workbench).filter_map(|other| other.read_with(cx, |other, _| other.workspace().map(|workspace| workspace.folders.iter().map(|folder| folder.fs_path().to_path_buf()).collect()))).collect();
         assert_eq!(opened, [["one", "two", "three"].map(|folder| fs_path_of(&dir.join(folder))).to_vec()]);
         std::fs::remove_dir_all(dir).unwrap();
@@ -365,7 +367,7 @@ mod tests {
         assert_eq!(cx.cx.update(|cx| cx.windows().len()), 2, "a new window opens the file");
         assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().is_none()));
         workbench.update(cx, |workbench, _| workbench.update_setting("window.openFilesInNewWindow", json!("off")));
-        cx.cx.update(|cx| cx.windows().into_iter().find(|handle| handle.downcast::<Workbench>().is_some_and(|handle| handle.entity(cx).is_ok_and(|other| other != workbench))).unwrap().update(cx, |_, window, _| window.remove_window()).unwrap());
+        cx.cx.update(|cx| cx.windows().into_iter().find(|handle| WorkbenchWindow::from_any(*handle).is_some_and(|handle| handle.entity(cx).is_ok_and(|other| other != workbench))).unwrap().update(cx, |_, window, _| window.remove_window()).unwrap());
         open_from_finder(cx);
         assert_eq!(cx.cx.update(|cx| cx.windows().len()), 1);
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().map(|editor| editor.document().path.clone())), Some(fs_path_of(&file)));
@@ -411,7 +413,7 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| workbench.open_protocol_url(&url, window, cx));
         cx.run_until_parked();
         assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().is_none()), "this window opens nothing");
-        let others: Vec<gpui::Entity<Workbench>> = cx.cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.entity(cx).ok()).collect());
+        let others: Vec<gpui::Entity<Workbench>> = cx.cx.update(|cx| all_projects(cx));
         let opened: Vec<_> = others.iter().filter(|other| **other != workbench).map(|other| other.read_with(cx, |other, _| other.editors.active().map(|editor| (editor.document().path.clone(), editor.selections[0].start().line)))).collect();
         assert_eq!(opened, [Some((fs_path_of(&file), 1))]);
         std::fs::remove_dir_all(dir).unwrap();

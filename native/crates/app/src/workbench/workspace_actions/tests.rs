@@ -9,6 +9,7 @@ use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+use crate::workbench_root::WorkbenchWindow;
 
 /// An empty window whose user settings are `settings`, over a fresh `rscode-open-<name>` folder holding
 /// `project/a.txt`.
@@ -42,7 +43,7 @@ fn run(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext, command:
 
 /// Every open window's workspace location (`None` for an empty one), sorted.
 fn window_folders(cx: &mut VisualTestContext) -> Vec<Option<PathBuf>> {
-    let windows: Vec<_> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+    let windows: Vec<_> = cx.windows().into_iter().filter_map(WorkbenchWindow::from_any).collect();
     let mut folders: Vec<_> = windows.into_iter().filter_map(|handle| handle.read_with(cx, |workbench, _| workbench.workspace_location()).ok()).collect();
     folders.sort();
     folders
@@ -50,7 +51,7 @@ fn window_folders(cx: &mut VisualTestContext) -> Vec<Option<PathBuf>> {
 
 /// The active editor's file in the window on `folder` (`None` for an empty window).
 fn active_file_in(folder: Option<&Path>, cx: &mut VisualTestContext) -> Option<PathBuf> {
-    let windows: Vec<_> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+    let windows: Vec<_> = cx.windows().into_iter().filter_map(WorkbenchWindow::from_any).collect();
     let found = windows.into_iter().find(|handle| handle.read_with(cx, |workbench, _| workbench.workspace_location().as_deref() == folder).unwrap_or(false));
     found.unwrap().read_with(cx, |workbench, _| workbench.editors.active().map(|editor| editor.document().path.clone())).unwrap()
 }
@@ -168,7 +169,7 @@ fn open_folder_of_a_workspace_json_outside_user_data_opens_it_as_a_file(cx: &mut
 fn open_folder_of_another_scheme_opens_a_virtual_workspace(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("scheme", "{}", cx);
     let opened = |cx: &mut VisualTestContext| {
-        let windows: Vec<_> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+        let windows: Vec<_> = cx.windows().into_iter().filter_map(WorkbenchWindow::from_any).collect();
         let mut opened: Vec<_> = windows.into_iter().filter_map(|handle| handle.read_with(cx, |workbench, _| workbench.workspace().map(|workspace| (workspace.folders[0].uri().scheme.clone(), workspace.is_virtual()))).ok()).collect();
         opened.sort();
         opened
@@ -176,7 +177,7 @@ fn open_folder_of_another_scheme_opens_a_virtual_workspace(cx: &mut TestAppConte
     // A local window on the same path is not the memfs folder's window.
     run(&workbench, cx, "vscode.openFolder", vec![uri(&dir), json!({ "forceReuseWindow": true })]).unwrap();
     let memfs = json!({ "scheme": "memfs", "authority": "", "path": dir.to_string_lossy() });
-    let new_window = cx.windows().into_iter().find_map(|handle| handle.downcast::<Workbench>()).unwrap();
+    let new_window = cx.windows().into_iter().find_map(WorkbenchWindow::from_any).unwrap();
     new_window.update(cx, |workbench, window, cx| drop(workbench.execute_command("vscode.openFolder", vec![memfs, json!({ "forceNewWindow": true })], window, cx))).unwrap();
     cx.run_until_parked();
     assert_eq!(opened(cx), [Some(("file".to_owned(), false)), Some(("memfs".to_owned(), true))]);
@@ -219,7 +220,7 @@ fn open_folder_on_an_allowed_unc_host_keeps_its_options(cx: &mut TestAppContext)
     workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
     cx.run_until_parked();
     assert_eq!(window_folders(cx), [Some(unc.clone())], "Allow replaces this window");
-    let handle = cx.windows().into_iter().find_map(|handle| handle.downcast::<Workbench>()).unwrap();
+    let handle = cx.windows().into_iter().find_map(WorkbenchWindow::from_any).unwrap();
     let opened = handle.read_with(cx, |workbench, _| workbench.editors.editors.iter().map(|editor| editor.document().path.clone()).collect::<Vec<_>>()).unwrap();
     assert_eq!(opened, [dir.join("project/a.txt"), unc.join("b.code-workspace")]);
     files::unc::restrict_unc_access_on_this_thread(None);
@@ -284,7 +285,7 @@ fn new_window_with_reuse_empties_this_window(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("new-window-reuse", "{}", cx);
     run(&workbench, cx, "vscode.openFolder", vec![uri(&dir.join("project")), json!({ "forceReuseWindow": true })]).unwrap();
     assert_eq!(window_folders(cx), [Some(dir.join("project"))]);
-    let folder_window = cx.windows().into_iter().find_map(|handle| handle.downcast::<Workbench>()).unwrap();
+    let folder_window = cx.windows().into_iter().find_map(WorkbenchWindow::from_any).unwrap();
     let outcome = folder_window.update(cx, |workbench, window, cx| workbench.execute_command("vscode.newWindow", vec![json!({ "reuseWindow": true })], window, cx)).unwrap();
     drop(outcome);
     cx.run_until_parked();
@@ -300,7 +301,7 @@ fn open_folder_opens_its_window_with_the_forced_profile(cx: &mut TestAppContext)
     std::fs::create_dir_all(dir.join("other")).unwrap();
     run(&workbench, cx, "vscode.openFolder", vec![uri(&dir.join("project")), json!({ "forceNewWindow": true, "forceProfile": "Work" })]).unwrap();
     run(&workbench, cx, "vscode.openFolder", vec![uri(&dir.join("other")), json!({ "forceReuseWindow": true, "forceTempProfile": true })]).unwrap();
-    let windows: Vec<_> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+    let windows: Vec<_> = cx.windows().into_iter().filter_map(WorkbenchWindow::from_any).collect();
     let mut profiles: Vec<_> = windows.into_iter().filter_map(|handle| handle.read_with(cx, |workbench, _| (workbench.workspace_location(), workbench.cli_profile.name.clone(), workbench.cli_profile.temp)).ok()).collect();
     profiles.sort();
     assert_eq!(profiles, [(Some(dir.join("other")), None, true), (Some(dir.join("project")), Some("Work".to_owned()), false)]);

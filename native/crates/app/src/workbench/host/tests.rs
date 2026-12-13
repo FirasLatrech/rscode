@@ -17,6 +17,7 @@ use crate::theme::load_theme;
 use crate::uri::Uri;
 use crate::windows_state::WindowState;
 use crate::workbench::Workbench;
+use crate::workbench_root::{WorkbenchWindow, workbench_windows};
 
 fn empty_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, gpui::AnyWindowHandle) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -47,7 +48,7 @@ fn launch_vs_code_opens_an_extension_development_window_with_the_debug_flags(cx:
     vcx.run_until_parked();
     let response = host.try_iter().find(|message| message.method == "$sendDAMessage").expect("the response").args[1].clone();
     assert_eq!((response["command"].clone(), response["success"].clone()), (json!("launchVSCode"), json!(true)));
-    let opened: Vec<_> = vcx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.read_with(vcx, |workbench, _| workbench.development.clone().map(|development| (development.extension_path, workbench.extension_host_debug.clone()))).ok().flatten()).collect();
+    let opened: Vec<_> = vcx.windows().into_iter().filter_map(WorkbenchWindow::from_any).filter_map(|handle| handle.read_with(vcx, |workbench, _| workbench.development.clone().map(|development| (development.extension_path, workbench.extension_host_debug.clone()))).ok().flatten()).collect();
     let env = [("A".to_owned(), "1".to_owned())].into_iter().collect();
     assert_eq!(opened, [(std::path::absolute("/tmp/ext").unwrap(), ExtensionHostDebug { port: Some(9229), break_on_start: true, debug_id: Some("s".into()), env })]);
 }
@@ -74,7 +75,7 @@ fn the_end_of_a_run_without_debugging_session_closes_its_extension_development_w
         workbench.session_ended("another", window, cx);
     });
     vcx.run_until_parked();
-    let debug_ids: Vec<_> = vcx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.read_with(vcx, |workbench, _| workbench.extension_host_debug.debug_id.clone()).ok()).collect();
+    let debug_ids: Vec<_> = vcx.windows().into_iter().filter_map(WorkbenchWindow::from_any).filter_map(|handle| handle.read_with(vcx, |workbench, _| workbench.extension_host_debug.debug_id.clone()).ok()).collect();
     assert_eq!(debug_ids, [None, Some("another".to_owned())], "the debugging window and the other session's window stay");
 }
 
@@ -260,7 +261,7 @@ fn a_file_opens_in_the_window_whose_folder_holds_it(cx: &mut TestAppContext) {
     cx.update(|cx| crate::workbench::url_handler::open_system_urls(vec![Uri::file(&dir.join("project/sub/deep.txt").to_string_lossy()).to_string(false)], cx));
     cx.run_until_parked();
     let opened: Vec<(Option<PathBuf>, Option<String>)> = cx.update(|cx| {
-        let workbenches = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.entity(cx).ok());
+        let workbenches = workbench_windows(cx).into_iter().filter_map(|handle| handle.entity(cx).ok());
         workbenches.map(|workbench| workbench.read(cx)).map(|workbench| (workbench.workspace().map(|workspace| workspace.folders[0].fs_path().to_path_buf()), workbench.editors.active().map(|editor| editor.document().path.file_name().unwrap().to_string_lossy().into_owned()))).collect()
     });
     assert_eq!(opened, [(None, None), (Some(dir.join("project")), Some("top.txt".into())), (Some(dir.join("project/sub")), Some("deep.txt".into()))]);
@@ -302,14 +303,14 @@ fn relaunching_the_last_window_does_not_quit_the_app(cx: &mut TestAppContext) {
     let locations: Vec<Option<PathBuf>> = cx.update(|cx| {
         cx.windows()
             .into_iter()
-            .filter_map(|handle| handle.downcast::<Workbench>())
+            .filter_map(WorkbenchWindow::from_any)
             .filter_map(|handle| handle.read(cx).ok().map(|workbench| workbench.workspace_location()))
             .collect()
     });
     assert_eq!(locations, [Some(dir.clone())]);
     #[cfg(not(target_os = "macos"))]
     {
-        let handle = cx.windows().into_iter().find_map(|handle| handle.downcast::<Workbench>()).unwrap();
+        let handle = cx.windows().into_iter().find_map(WorkbenchWindow::from_any).unwrap();
         handle
             .update(cx, |workbench, window, cx| {
                 _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx);
@@ -335,8 +336,8 @@ fn open_workspace(workspace: &config::workspace::Workspace, cx: &mut TestAppCont
     cx.update(|cx| open_request_window(crate::WindowRequest { workspace: Some(workspace.clone()), ..Default::default() }, cx));
 }
 
-fn workbenches(cx: &mut TestAppContext) -> Vec<gpui::WindowHandle<Workbench>> {
-    cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect())
+fn workbenches(cx: &mut TestAppContext) -> Vec<WorkbenchWindow> {
+    cx.update(|cx| workbench_windows(cx))
 }
 
 fn open_workspaces(cx: &mut TestAppContext) -> Vec<Option<config::workspace::Workspace>> {

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use exthost::scan::scan_extension;
-use gpui::{App, AppContext, BorrowAppContext, TestAppContext, WindowHandle, WindowOptions};
+use gpui::{App, AppContext, BorrowAppContext, TestAppContext, WindowOptions};
 
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
@@ -9,10 +9,11 @@ use crate::theme::load_theme;
 use crate::user_data_profile::UserDataProfilesService;
 use crate::workbench::Workbench;
 use crate::WindowRequest;
+use crate::workbench_root::{WorkbenchWindow, workbench_windows};
 
 /// main.rs `open_window` without the extensions and the extension host: a workbench window on the profile the
 /// app's profiles service resolves for the request.
-pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> WindowHandle<Workbench> {
+pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> WorkbenchWindow {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
@@ -25,6 +26,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> WindowHandle<
         })
     })
     .unwrap()
+    .into()
 }
 
 /// A fresh user data folder with the app's profiles service on it.
@@ -35,7 +37,7 @@ pub(crate) fn profiles_service(name: &str, cx: &mut TestAppContext) -> PathBuf {
     data
 }
 
-pub(crate) fn profile_names(handle: WindowHandle<Workbench>, cx: &mut TestAppContext) -> Vec<String> {
+pub(crate) fn profile_names(handle: WorkbenchWindow, cx: &mut TestAppContext) -> Vec<String> {
     let commands = handle.read_with(cx, |workbench, _| workbench.commands.ids().filter(|id| id.starts_with("workbench.action.openProfile.")).map(str::to_owned).collect::<Vec<_>>()).unwrap();
     let mut names: Vec<String> = commands.into_iter().map(|id| id.trim_start_matches("workbench.action.openProfile.").to_owned()).collect();
     names.sort();
@@ -50,7 +52,7 @@ fn profile_windows_open_in_this_process(cx: &mut TestAppContext) {
     let main = cx.update(|cx| open_window(WindowRequest::default(), cx));
     main.update(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.profiles.actions.createTemporaryProfile", vec![], window, cx))).unwrap();
     cx.run_until_parked();
-    let windows: Vec<WindowHandle<Workbench>> = cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect());
+    let windows: Vec<WorkbenchWindow> = cx.update(|cx| workbench_windows(cx));
     assert_eq!(windows.len(), 2, "the temporary profile's window is a window of this process");
     let current = windows.iter().find(|handle| **handle != main).unwrap().read_with(cx, |workbench, _| workbench.user_data_profiles.state.as_ref().unwrap().current.clone()).unwrap();
     assert!(current.is_transient && current.name == "Temp 1", "{current:?}");

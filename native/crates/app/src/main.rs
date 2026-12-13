@@ -137,33 +137,30 @@ mod user_data_profile;
 #[cfg(target_os = "windows")]
 mod win32;
 mod windows_state;
+mod project_open;
 mod workbench;
+mod workbench_root;
 mod workspace_trust;
 #[cfg(target_os = "linux")]
 mod x11;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use config::configuration::Overrides;
 use config::registry::Registry;
 use config::service::Settings;
 use config::workspace::Workspace;
 use exthost::extension_development::{ExtensionDevelopment, ExtensionHostDebug};
-use exthost::extension_management::{UserExtensions, add_user_extensions};
-use exthost::main_thread_storage::MainThreadStorage;
+use exthost::extension_management::UserExtensions;
 use exthost::scan::{ScannedExtension, scan_builtin_extensions};
-use exthost::session::SessionPaths;
 use exthost::Runtime;
 use gpui::{App, Bounds, Keystroke, TitlebarOptions, Window, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use gpui_platform::application;
 use serde_json::json;
 use anyhow::Context as _;
-use extension_host_start::{HostLaunch, HostProcess, HostStart};
-use languages::Languages;
 use theme::load_theme;
-use workbench::Workbench;
+use workbench_root::{WindowRoot, WorkbenchWindow, workbench_windows};
 
 fn main() -> anyhow::Result<()> {
     perf::mark("code/didStartMain");
@@ -323,7 +320,7 @@ fn main() -> anyhow::Result<()> {
         }
         // app.ts `resolveShellEnvironment(..., notifyOnError: true)` once the first window opened: to the focused one.
         if let Some(message) = shell_env_error
-            && let Some(handle) = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>())
+            && let Some(handle) = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(WorkbenchWindow::from_any)
         {
             let _ = handle.update(cx, |workbench, window, cx| workbench.show_resolve_shell_env_error(message, window, cx));
         }
@@ -413,125 +410,21 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
 
 /// windowsMainService.ts `openInBrowserWindow`: a window with its own settings, storage, trust, extension host and
 /// workbench, as each reference window has.
-pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
-    let WindowRequest { workspace, files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, backup_folder, ui, profile: cli_profile, no_recent_entry } = request;
-    let app = cx.global::<AppState>();
-    let (args, runtime, user_data, app_root, builtins, shared_storage) = (app.args.clone(), app.runtime, app.user_data.clone(), app.app_root.clone(), app.builtins.clone(), app.shared_storage.clone());
-    let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
-    let user_extensions_folder = app.user_extensions_folder.clone();
-    let (profile, default_profile, profiles_home) = cx.update_global(|service: &mut user_data_profile::UserDataProfilesService, _| {
-        let profile = service.resolve(workspace.as_ref(), cli_profile.name.as_deref(), cli_profile.temp, development.is_some());
-        (profile, service.profiles.default_profile().clone(), service.profiles.profiles_home.clone())
-    });
-    let user_extensions = UserExtensions { extensions_file: profile.current.extensions_resource.clone(), profiles_home: Some(profiles_home), ..UserExtensions::new(user_extensions_folder, &VERSION) };
-    let mut extensions = builtins.clone();
-    add_user_extensions(&mut extensions, user_extensions.scan()?);
-    if let Some(development) = &development {
-        development.add_extension(&mut extensions)?;
-    }
-    let proposed_api = exthost::proposed_api::ProposedApi::new(
-        &exthost::proposed_api::Environment {
-            is_built: product::is_bundled(&app_root),
-            is_extension_development: development.is_some(),
-            quality: product::quality(),
-            enabled_proposed_api: exthost::proposed_api::enabled_proposed_api(&args),
-        },
-        product::get("extensionEnabledApiProposals"),
-    );
-    proposed_api.update_enabled_api_proposals(&mut extensions);
-    let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
-    perf::mark("code/willInitStorage");
-    let storage = match extension_tests {
-        true => MainThreadStorage::in_memory(),
-        false => MainThreadStorage::open(&SessionPaths { app_root: &app_root, user_data: &user_data, workspace: workspace.as_ref() }, &profile.current.global_storage_home)?,
-    };
-    let application_storage = match extension_tests || profile.current.is_default {
-        true => storage.profile.clone(),
-        false => {
-            let home = &default_profile.global_storage_home;
-            std::fs::create_dir_all(home)?;
-            Arc::new(Mutex::new(storage::Storage::open(&home.join("state.vscdb"))))
-        }
-    };
-    perf::mark("code/didInitStorage");
-    // The extensions the user disabled stay out of the host and the registries (extensionEnablementService.ts).
-    let developed: Vec<String> = extensions.iter().filter(|extension| extension.description["isUnderDevelopment"] == true).map(|extension| extension.id.clone()).collect();
-    let installed = extensions.clone();
-    // Read before locking storage.profile: for the default profile application_storage is the same mutex.
-    let bisect = workbench::extension_bisect::BisectState::read(&application_storage.lock().unwrap());
-    let disabled = {
-        let mut profile = storage.profile.lock().unwrap();
-        let mut workspace_storage = storage.workspace.lock().unwrap();
-        workbench::extensions_view::disabled_at_startup(&installed, &mut profile, workspace.is_some().then_some(&mut *workspace_storage), &developed, bisect.as_ref(), None)
-    };
-    extensions.retain(|extension| !disabled.contains(&extension.id));
-    let load_settings = |extensions: &[ScannedExtension]| {
-        let described: Vec<(&str, &serde_json::Value)> = extensions.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
-        let mut settings = Settings::load_with_profile(Registry::with_extensions(&described), user_data.join("User"), user_data_profile::user_files(&profile.current, &default_profile), workspace.clone());
-        settings.set_policy_values(policy::read_native_policies(&settings.registry, policy::BUNDLE_IDENTIFIER));
-        settings
-    };
-    perf::mark("code/willInitWorkspaceService");
-    let mut settings = load_settings(&extensions);
-    perf::mark("code/didInitWorkspaceService");
-    let setting = |key: &str| settings.get_value(Some(key), &Overrides::default());
-    let new_window_dimensions = setting("window.newWindowDimensions").and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
-    // Linux: `window.titleBarStyle` custom opens the window without the desktop's title bar (title_bar_style.rs).
-    let window_decorations = workbench::title_bar_style::window_options_decorations(setting("window.titleBarStyle") == Some(json!("native")));
-    // windowsMainService.ts: `--skip-add-to-recently-opened` (cli.ts sets it for the stdin file) and an open's
-    // `noRecentEntry` keep them out.
-    if !no_recent_entry && !args.iter().any(|arg| arg == "--skip-add-to-recently-opened") {
-        add_recently_opened(&mut shared_storage.lock().unwrap(), workspace.as_ref(), files.open.iter().map(|file| file.path.as_path()));
-    }
-    let workspace_trust = workspace_trust::WorkspaceTrust::new(shared_storage.clone(), workspace_trust::Startup {
-        // workspaceTrust.ts isWorkspaceTrustEnabled: only an explicit false turns the setting off.
-        enabled: !args.iter().any(|arg| arg == "--disable-workspace-trust") && setting("security.workspace.trust.enabled") != Some(json!(false)),
-        workspace: workspace.as_ref(),
-        empty_window_trusted: setting("security.workspace.trust.emptyWindow") == Some(json!(true)),
-        workspace_storage: &mut storage.workspace.lock().unwrap(),
-        user_data: &user_data,
-    });
-    let virtual_workspace = workspace.as_ref().filter(|workspace| workspace.is_virtual()).map(|_| setting("extensions.supportVirtualWorkspaces").unwrap_or_default());
-    if !workspace_trust.is_trusted() {
-        let configured = setting("extensions.supportUntrustedWorkspaces").unwrap_or_default();
-        let count = extensions.len();
-        extensions.retain(|extension| !workspace_trust::disabled_when_untrusted(extension, workspace.as_ref(), &configured));
-        if extensions.len() != count {
-            settings = load_settings(&extensions);
-        }
-        settings.update_workspace_trust(false);
-    }
-    // extensionEnablementService.ts `_isDisabledByVirtualWorkspace`, read once the settings hold the user's value.
-    if let Some(configured) = &virtual_workspace {
-        let disabled = {
-            let mut profile = storage.profile.lock().unwrap();
-            workbench::extensions_view::disabled_at_startup(&extensions, &mut profile, Some(&mut *storage.workspace.lock().unwrap()), &developed, bisect.as_ref(), Some(configured))
-        };
-        if !disabled.is_empty() {
-            extensions.retain(|extension| !disabled.contains(&extension.id));
-            settings = load_settings(&extensions);
-        }
-    }
-    let theme = match flag_value("--theme") {
-        Some(theme_id) => load_theme(&extensions, &theme_id)?,
-        None => settings_theme(&extensions, &settings, cx)?,
-    };
-    let file_icons = settings_file_icons(&extensions, &settings)?;
-    let color_themes = theme::color_themes(&extensions)?;
-    let settings = Arc::new(Mutex::new(settings));
-    let keybindings_file = profile.current.keybindings_resource.clone();
-
+pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<WorkbenchWindow> {
+    let mut prepared = project_open::prepare_project(request, cx)?;
+    let (user_data, workspace, backup_folder, extension_tests) = (prepared.user_data.clone(), prepared.workspace.clone(), prepared.backup_folder.clone(), prepared.extension_tests);
+    let (new_window_dimensions, window_decorations, ui) = (prepared.new_window_dimensions.clone(), prepared.window_decorations, prepared.ui.take());
     // Same size as the reference capture in port/tools/ref-screenshot, so pixel diffs line up.
     let mut bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
     // A half-point origin (an odd display height, e.g. 1650 px over screen sharing) makes the drawable 1 point taller.
     bounds.origin = point(bounds.origin.x.round(), bounds.origin.y.round());
-    let open_windows: Vec<Bounds<gpui::Pixels>> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).filter_map(|handle| handle.update(cx, |_, window, _| window.bounds()).ok()).collect();
+    let open_windows: Vec<Bounds<gpui::Pixels>> = workbench_windows(cx).into_iter().filter_map(|handle| handle.update(cx, |_, window, _| window.bounds()).ok()).collect();
     let location = windows_state::WindowState::of(workspace.as_ref(), backup_folder.clone(), None);
     // Only a restored window of an exact restore asks for it; it must not take focus (windowImpl.ts `applyState`).
     let minimized = ui.is_some_and(|ui| ui.minimized);
     let ui = ui.or_else(|| windows_state::stored_ui_state(&user_data, &location, open_windows.is_empty(), cx).filter(|_| !extension_tests));
     // windowsStateHandler.ts `doGetNewWindowState` for a window without a stored state: `window.newWindowDimensions`.
-    let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>());
+    let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(WorkbenchWindow::from_any);
     let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| window.window_bounds()).ok());
     let default_bounds = match (new_window_dimensions.as_str(), last_active_bounds) {
         ("maximized", _) => WindowBounds::Maximized(bounds),
@@ -550,159 +443,15 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::product::linux_desktop_name(), focus: !minimized, window_decorations, ..Default::default() };
     perf::mark("code/willOpenNewWindow");
     perf::mark("code/willCreateCodeWindow");
-    let window = {
-        cx.open_window(options, |window, cx| {
-            perf::mark("code/willStartWorkbench");
-            cx.new(|cx| {
-                let languages = Languages::new(&extensions);
-                let (host_start, mut host) = HostStart::new(theme.kind, &languages);
-                host.configuration_scopes = development.is_some();
-                perf::mark("code/willCreateWorkbenchContributions/1");
-                let mut workbench = Workbench::new(theme, app_root.clone(), workspace.clone(), languages, settings.clone(), host, cx);
-                perf::mark("code/didCreateWorkbench");
-                perf::mark("code/didCreateWorkbenchContributions/2");
-                cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
-                workbench::title_bar_style::refresh_on_decorations_change(window);
-                workbench.sync_app_icon();
-                workbench.apply_proxy_settings();
-                let window_logs = exthost::session::window_logs_path(&user_data);
-                workbench.register_window_log(window_logs.join("renderer.log"));
-                let home = home_dir().unwrap_or_default();
-                workbench.start_logs(output::log_levels::argv_file(&home), window_logs.parent().expect("a session folder").to_path_buf(), cx);
-                workbench.skip_dialogs = development.as_ref().is_some_and(|development| development.tests_path.is_some());
-                workbench.refresh_keyboard_mapper();
-                workbench.extension_development = development.is_some();
-                workbench.development = development.clone();
-                workbench.extension_host_debug = host_debug.clone();
-                workbench.proposed_api = proposed_api.clone();
-                workbench.cli_profile = cli_profile.clone();
-                workbench.load_keybindings(keybindings::default_keybindings(&extensions), keybindings_file.clone());
-                // The watchers' errors prompt on a later turn (workspace_watcher.rs `watch_errors`), after
-                // `restore_workspace_state` below.
-                workbench.watch_settings_files(window, cx);
-                workbench.migrate_configurations(cx);
-                workbench.watch_policies(cx);
-                workbench.start_file_watcher(cx);
-                workbench.start_keybindings_watcher(cx);
-                workbench.start_system_wide_keybindings(window, cx);
-                workbench.register_update_actions(window, cx);
-                workbench.set_command_palette_menu(command_palette::menu(&extensions));
-                workbench.menus.extend(menus::extension_menus(&extensions));
-                workbench.command_icons = menus::command_icons(&extensions);
-                workbench.submenu_icons = menus::submenu_icons(&extensions);
-                workbench.status_entries = main_thread_status_bar::static_entries(&extensions);
-                workbench.file_icons = file_icons;
-                workbench.product_icons = product_icons::settings_product_icons(&extensions, &settings.lock().unwrap());
-                workbench.color_themes = color_themes;
-                workbench.set_tree_views(&extensions, cx);
-                extension_point_messages::report(&extensions);
-                workbench.host.set_running_extensions(&extensions);
-                workbench.extensions = extensions.clone();
-                workbench.start_tasks();
-                if let Some(folder) = &export_default_keybindings {
-                    match workbench.export_default_keybindings(folder) {
-                        Ok(path) => eprintln!("[workbench.contrib.keybindingsExport] Wrote {}", path.display()),
-                        Err(error) => eprintln!("[workbench.contrib.keybindingsExport] Failed to generate default keybindings {error}"),
-                    }
-                    cx.quit();
-                }
-                workbench.restore_profile_state(storage.profile.clone(), application_storage);
-                workbench.restore_workspace_state(storage.workspace.clone());
-                workbench.workspace_trust = workspace_trust;
-                workbench.shared_storage = shared_storage;
-                workbench.watch_recently_opened(window, cx);
-                workbench.watch_window_focus(window, cx);
-                workbench.watch_window_close(window, cx);
-                workbench.set_installed_extensions(builtins.clone(), user_extensions.clone_for_profile(), developed.clone(), cx);
-                workbench.start_extensions_watcher(cx);
-                workbench.set_user_data_profiles(profile, cx);
-                workbench.install_template_extensions(window, cx);
-                workbench.offer_settings_import(window, cx);
-                workbench.start_terminal_host();
-                workbench.watch_editor_focus(window, cx);
-                workbench.watch_comment_reply_blur(window, cx);
-                workbench.show_trust_modal_on_start(window, cx);
-                workbench.restore_notebook_editors(window, cx);
-                workbench.start_backups(&user_data, backup_folder, window, cx);
-                perf::mark("code/willRestoreEditors");
-                let resolver_cache = workbench.take_editor_resolver_cache();
-                let editors_known = workbench.restore_custom_editors_memento();
-                if !editors_known {
-                    workbench.set_restored_editor_type_controls();
-                }
-                let restores_parts = files.is_empty();
-                workbench.open_command_line_files(files, Some((&resolver_cache, editors_known)), window, cx);
-                if restores_parts && workbench.editors.active().is_some() && window.focused(cx).is_none() {
-                    // editorGroupView.ts `restoreEditors`: the active group's restored editor takes the focus unless
-                    // something else took it meanwhile.
-                    window.focus(&workbench.editor_focus, cx);
-                }
-                // editorParts.ts `restoreParts`: the editor windows come back when the main part restored its state.
-                if restores_parts {
-                    workbench.restore_auxiliary_windows(cx);
-                }
-                workbench.revive_terminals(window, cx);
-                workbench.run_startup_page(args.iter().any(|arg| arg == "--skip-welcome"), window, cx);
-                workbench.show_release_notes_after_update(args.iter().any(|arg| arg == "--skip-release-notes"), window, cx);
-                perf::set_startup_editors(workbench.visible_editor_ids());
-                perf::mark("code/didRestoreEditors");
-                if let Some(url) = &open_url {
-                    workbench.open_protocol_url(url, window, cx);
-                }
-                let launch = HostLaunch { process: HostProcess::Runtime(runtime), user_data: user_data.clone() };
-                workbench.host_launch = Some(launch.clone());
-                let activated = workbench.spawn_extension_host(host_start, launch, development, window, cx);
-                if let Some(path) = screenshot {
-                    cx.spawn_in(window, async move |workbench, cx| {
-                        if activated.await.is_err() {
-                            return;
-                        }
-                        // Captured once eager extensions are up, so the frame shows the workbench as the host left it.
-                        cx.background_executor().timer(Duration::from_millis(500)).await;
-                        if !screenshot_keys.is_empty() {
-                            cx.update(|window, cx| {
-                                for keystroke in &screenshot_keys {
-                                    window.dispatch_keystroke(keystroke.clone(), cx);
-                                }
-                            })
-                            .ok();
-                        }
-                        for step in screenshot_input.split(';').filter(|step| !step.trim().is_empty()) {
-                            let input = screenshot_step(step).with_context(|| format!("--screenshot-input step {step:?}"));
-                            let dispatched = input.and_then(|input| cx.update(|window, cx| window.dispatch_event(input, cx)));
-                            if let Err(error) = dispatched {
-                                eprintln!("{error:#}");
-                                std::process::exit(1);
-                            }
-                            cx.background_executor().timer(Duration::from_millis(300)).await;
-                        }
-                        // The editor's scrollbars show at open and after a scroll, hide 500ms later and fade out
-                        // over 800ms; ref-screenshot waits the same.
-                        cx.background_executor().timer(Duration::from_millis(1500)).await;
-                        // The capture reads the last frame: draw one now without the input carets.
-                        workbench.update(cx, |workbench, _| workbench.input_carets_hidden = true).ok();
-                        cx.update(|window, _| window.refresh()).ok();
-                        cx.background_executor().timer(Duration::from_millis(100)).await;
-                        let saved = cx.update(|window, _| save_screenshot(window, &path)).and_then(|result| result);
-                        if let Err(error) = saved {
-                            eprintln!("screenshot failed: {error:#}");
-                            std::process::exit(1);
-                        }
-                        cx.update(|_, cx| cx.quit()).ok();
-                    })
-                    .detach();
-                }
-                perf::mark("code/didStartWorkbench");
-                workbench.restored_at = Some(std::time::Instant::now());
-                workbench
-            })
-        })?
-    };
+    let window = cx.open_window(options, |window, cx| {
+        let workbench = prepared.build(window, cx);
+        cx.new(|_| WindowRoot::new(workbench))
+    })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
     }
     perf::mark("code/didCreateCodeWindow");
-    Ok(window)
+    Ok(window.into())
 }
 
 /// package.json `version`, with `-<quality>` on a build that is not stable (`insider`), as gulpfile.vscode.ts writes it.

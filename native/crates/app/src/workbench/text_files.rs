@@ -30,6 +30,7 @@ use crate::editor::{EditReason, OpenEditor, OpenError, TextDocument, on_disk, ur
 use crate::host_sync::FileJob;
 use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
+use crate::workbench_root::WorkbenchWindow;
 
 #[cfg(test)]
 mod tests;
@@ -425,7 +426,7 @@ impl Workbench {
     /// Runs `run` with the workbench's window, for work a caller without one must do there.
     pub(super) fn in_window(&self, cx: &mut Context<Self>, run: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static) {
         cx.spawn(async move |_, cx| {
-            let window = cx.update(|cx| cx.windows().into_iter().find_map(|window| window.downcast::<Workbench>()));
+            let window = cx.update(|cx| cx.windows().into_iter().find_map(WorkbenchWindow::from_any));
             if let Some(window) = window {
                 let _ = window.update(cx, |workbench, window, cx| run(workbench, window, cx));
             }
