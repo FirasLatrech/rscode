@@ -233,6 +233,7 @@ impl Workbench {
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
             .children(bottom_line)
             .children(rows);
+        let strip = self.tab_bar_drop(strip, group, cx);
         // connectedEditorTabs.css `.wrapping > .editor-toolbars`: one wrapped row high, 1px above the strip's bottom.
         let actions = actions.map(|actions| actions.absolute().right_0().bottom(px(if connected { 1. } else { 0. })).h(px(WRAPPED_TAB_ROW_HEIGHT)));
         let (strip, actions) = self.measure_tab_strip(strip, actions, height);
