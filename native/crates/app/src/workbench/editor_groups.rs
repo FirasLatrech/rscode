@@ -59,6 +59,15 @@ impl Render for DraggedTab {
     }
 }
 
+/// multiRowEditorTabsControl.ts: the tab bar a tab is in. With `workbench.editor.pinnedTabsOnSeparateRow` the pinned
+/// tabs have a bar of their own (`stickyEditorTabsControl`) above the others' (`unstickyEditorTabsControl`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TabBar {
+    All,
+    Pinned,
+    Unpinned,
+}
+
 /// A terminal being dragged out of the panel (terminalTabsList.ts `TerminalTabsDragAndDrop.onDragStart`, which puts the
 /// instance in `TerminalDataTransfers.Terminals`): its workbench and instance id.
 #[derive(Clone, Copy)]
@@ -134,10 +143,10 @@ pub(super) struct EditorGroups {
     drop_overlay: std::cell::RefCell<Option<(gpui::ElementId, Transition<4>)>>,
     /// The tab being dragged, from the drag's start to its release (auxiliary_windows.rs `cross_window_drag`).
     pub(super) dragged_tab: Option<DraggedTab>,
-    /// multiEditorTabsControl.ts `updateDropFeedback`: the group and index a dragged tab drops at in its tab bar.
-    tab_drop: Option<(u32, usize)>,
-    /// The tab bar the dragged tab is over, by group, and its bounds.
-    tab_bar_over: Option<(u32, Bounds<Pixels>)>,
+    /// multiEditorTabsControl.ts `updateDropFeedback`: the group, tab bar and index a dragged tab drops at.
+    tab_drop: Option<(u32, TabBar, usize)>,
+    /// The tab bar the dragged tab is over, by group and bar, and its bounds.
+    tab_bar_over: Option<(u32, TabBar, Bounds<Pixels>)>,
     /// Each group's tab bars' scrolling, by group and `upper` bar; read while drawing.
     pub(super) tab_scrolls: std::cell::RefCell<HashMap<(u32, bool), super::editor_view::tab_scroll::TabScroll>>,
     /// Each group's tab widths as laid out, for wrapping its tabs.
@@ -1051,13 +1060,11 @@ impl Workbench {
 
     /// multieditortabscontrol.ts: a tab drags to another place in its group, another group's tabs, or a group's
     /// drop area; over a tab the `tab.dragAndDropBorder` line marks where it goes.
-    /// A tab of `group` (a tab strip's, or an Open Editors row): dragged, and the drop before it.
-    pub(super) fn tab_drag_and_drop(&self, tab: Stateful<Div>, group: u32, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// A tab of `group` in its tab bar `bar`: dragged, and the drop before it, or after it on its right half.
+    pub(super) fn tab_drag_and_drop(&self, tab: Stateful<Div>, group: u32, bar: TabBar, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let dragged = self.dragged_tab(group, index, cx);
-        let border = self.theme.color("tab.dragAndDropBorder").unwrap_or(self.foreground_or("tab.activeForeground"));
         let workbench = cx.entity().downgrade();
-        let last = index + 1 == self.editors.group_tabs(group).0.len();
-        let drop = self.tab_drop_at(group, cx);
+        let drop_before = self.tab_drop_at(group, bar, cx) == Some(index);
         tab.on_drag(dragged, move |dragged, offset, _, cx| {
             let dragged = DraggedTab { offset, ..dragged.clone() };
             let _ = workbench.update(cx, |workbench, _| {
@@ -1066,78 +1073,102 @@ impl Workbench {
             });
             cx.new(|_| dragged)
         })
-            .when(drop == Some(index), |tab| tab.border_l_2().border_color(border))
+            .when(drop_before, |tab| tab.border_l_2().border_color(self.tab_drop_border()))
             // `getTabDragOverLocation`: the right half of a tab drops after it; past the last tab in its bar
             // (`isDropAfterLastTabTarget`) the drop goes after the last tab.
             .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
                 let (bounds, position) = (event.bounds, event.event.position);
-                let in_bar = workbench.editor_groups.tab_bar_over.is_some_and(|(over, bar)| over == group && bar.contains(&position));
-                let past_last = last && in_bar && position.x > bounds.right() && position.y >= bounds.top() && position.y <= bounds.bottom();
-                if !bounds.contains(&position) && !past_last {
+                let in_bar = || workbench.editor_groups.tab_bar_over.is_some_and(|(over, over_bar, bar_bounds)| (over, over_bar) == (group, bar) && bar_bounds.contains(&position));
+                let past_last = || position.x > bounds.right() && position.y >= bounds.top() && position.y <= bounds.bottom() && in_bar() && index + 1 == workbench.tab_bar_end(group, bar);
+                if !bounds.contains(&position) && !past_last() {
                     return;
                 }
                 let at = if position.x > bounds.left() + bounds.size.width / 2. { index + 1 } else { index };
-                workbench.set_tab_drop(Some((group, at)), cx);
+                workbench.set_tab_drop(Some((group, bar, at)), cx);
             }))
             .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
-                workbench.editor_groups.drop_target = None;
-                let at = workbench.editor_groups.tab_drop.take().filter(|(over, _)| *over == group).map_or(index, |(_, at)| at);
-                workbench.move_dragged_tab(dragged, group, Some(at), window, cx);
+                let at = workbench.tab_drop_slot(group, bar).unwrap_or(index);
+                workbench.drop_tab_in_bar(dragged, group, bar, at, window, cx);
             }))
     }
 
     /// multiEditorTabsControl.ts's tabs container: a tab dropped on a tab bar's empty space goes after its last tab,
     /// and the bar forgets the drop feedback when the drag leaves it.
-    pub(super) fn tab_bar_drop(&self, bar: Div, group: u32, cx: &mut Context<Self>) -> Div {
-        bar.on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
-            let state = &mut workbench.editor_groups;
-            if event.bounds.contains(&event.event.position) {
-                state.tab_bar_over = Some((group, event.bounds));
-            } else if state.tab_bar_over.is_some_and(|(over, _)| over == group) {
-                state.tab_bar_over = None;
-                if state.tab_drop.is_some_and(|(over, _)| over == group) {
-                    workbench.set_tab_drop(None, cx);
+    pub(super) fn tab_bar_drop(&self, element: Div, group: u32, bar: TabBar, cx: &mut Context<Self>) -> Div {
+        element
+            .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                let state = &mut workbench.editor_groups;
+                if event.bounds.contains(&event.event.position) {
+                    state.tab_bar_over = Some((group, bar, event.bounds));
+                } else if state.tab_bar_over.is_some_and(|(over, over_bar, _)| (over, over_bar) == (group, bar)) {
+                    state.tab_bar_over = None;
+                    if state.tab_drop.is_some_and(|(over, over_bar, _)| (over, over_bar) == (group, bar)) {
+                        workbench.set_tab_drop(None, cx);
+                    }
                 }
-            }
-        }))
-        .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
-            let at = workbench.editor_groups.tab_drop.take().filter(|(over, _)| *over == group).map(|(_, at)| at);
-            match at {
-                Some(at) => {
-                    workbench.editor_groups.drop_target = None;
-                    workbench.move_dragged_tab(dragged, group, Some(at), window, cx);
-                }
-                None => workbench.drop_tab_at_end(dragged, group, window, cx),
-            }
-        }))
+            }))
+            .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| workbench.drop_tab_at_end(dragged, group, bar, window, cx)))
     }
 
-    /// Where a tab dragged over `group`'s tab bar drops.
-    fn tab_drop_at(&self, group: u32, cx: &Context<Self>) -> Option<usize> {
-        self.editor_groups.tab_drop.filter(|(over, _)| *over == group && cx.has_active_drag()).map(|(_, at)| at)
+    /// The index after the last tab of `group`'s bar `bar`: its sticky count in the pinned tabs' bar.
+    fn tab_bar_end(&self, group: u32, bar: TabBar) -> usize {
+        let tabs = self.editors.group_tabs(group).0;
+        match bar {
+            TabBar::Pinned => tabs.iter().take_while(|editor| editor.sticky).count(),
+            TabBar::All | TabBar::Unpinned => tabs.len(),
+        }
+    }
+
+    /// Where a tab dragged over `group`'s tab bar `bar` drops; read while the drag lasts.
+    fn tab_drop_at(&self, group: u32, bar: TabBar, cx: &Context<Self>) -> Option<usize> {
+        self.tab_drop_slot(group, bar).filter(|_| cx.has_active_drag())
+    }
+
+    /// The drop's index in `group`'s tab bar `bar`, also in a drop handler, which runs after gpui ends the drag.
+    fn tab_drop_slot(&self, group: u32, bar: TabBar) -> Option<usize> {
+        self.editor_groups.tab_drop.filter(|(over, over_bar, _)| (*over, *over_bar) == (group, bar)).map(|(_, _, at)| at)
+    }
+
+    fn tab_drop_border(&self) -> gpui::Rgba {
+        self.theme.color("tab.dragAndDropBorder").unwrap_or(self.foreground_or("tab.activeForeground"))
     }
 
     /// multieditortabscontrol.css `.tab.drop-target-left::after`: the drop line after the last tab, 2px past its end,
     /// with `z-index: 11` above the tabs, so it goes after everything the tab draws, the active tab's shoulders too.
-    pub(super) fn tab_drop_end_line(&self, group: u32, index: usize, cx: &Context<Self>) -> Option<Div> {
-        let last = index + 1 == self.editors.group_tabs(group).0.len();
-        let border = self.theme.color("tab.dragAndDropBorder").unwrap_or(self.foreground_or("tab.activeForeground"));
-        (last && self.tab_drop_at(group, cx) == Some(index + 1)).then(|| div().debug_selector(|| "tab-drop-end-line".into()).absolute().top_0().h_full().w(px(2.)).right(px(-2.)).bg(border))
+    pub(super) fn tab_drop_end_line(&self, group: u32, bar: TabBar, index: usize, cx: &Context<Self>) -> Option<Div> {
+        if self.tab_drop_at(group, bar, cx) != Some(index + 1) || index + 1 != self.tab_bar_end(group, bar) {
+            return None;
+        }
+        Some(div().debug_selector(|| "tab-drop-end-line".into()).absolute().top_0().h_full().w(px(2.)).right(px(-2.)).bg(self.tab_drop_border()))
     }
 
-    fn set_tab_drop(&mut self, drop: Option<(u32, usize)>, cx: &mut Context<Self>) {
+    fn set_tab_drop(&mut self, drop: Option<(u32, TabBar, usize)>, cx: &mut Context<Self>) {
         if self.editor_groups.tab_drop != drop {
             self.editor_groups.tab_drop = drop;
             cx.notify();
         }
     }
 
-    /// multiEditorTabsControl.ts: a tab dropped on the add tab button goes after the last tab.
-    pub(super) fn drop_tab_at_end(&mut self, dragged: &DraggedTab, group: u32, window: &mut Window, cx: &mut Context<Self>) {
+    /// multiEditorTabsControl.ts: a tab dropped on a tab bar's empty space or its add tab button goes after its last
+    /// tab, where the drop line shows if it does.
+    pub(super) fn drop_tab_at_end(&mut self, dragged: &DraggedTab, group: u32, bar: TabBar, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.tab_drop_slot(group, bar).unwrap_or_else(|| self.tab_bar_end(group, bar));
+        self.drop_tab_in_bar(dragged, group, bar, at, window, cx);
+    }
+
+    /// multiEditorTabsControl.ts `onDrop` in `group`'s tab bar `bar`: the tab goes to `at`, pinned in the pinned tabs'
+    /// bar (`sticky: true` at its end) and unpinned in the others' (multiRowEditorTabsControl.ts `unstickEditor`).
+    fn drop_tab_in_bar(&mut self, dragged: &DraggedTab, group: u32, bar: TabBar, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.editor_groups.drop_target = None;
         self.editor_groups.tab_drop = None;
-        let count = self.with_group(group, |workbench| workbench.editors.editors.len());
-        self.move_dragged_tab(dragged, group, Some(count), window, cx);
+        let moved = (bar != TabBar::All && dragged.is_from(cx.entity_id())).then(|| self.editors.group_tabs(dragged.group).0.get(dragged.index).map(|editor| editor.model_id)).flatten();
+        self.move_dragged_tab(dragged, group, Some(at), window, cx);
+        let Some(moved) = moved else { return };
+        self.with_group(group, |workbench| {
+            let Some(index) = workbench.editors.editors.iter().position(|editor| editor.model_id == moved) else { return };
+            let _ = if bar == TabBar::Pinned { workbench.editors.stick(index) } else { workbench.editors.unstick(index) };
+        });
+        self.editors_changed(cx);
     }
 
     pub(super) fn dragged_tab(&self, group: u32, index: usize, cx: &Context<Self>) -> DraggedTab {

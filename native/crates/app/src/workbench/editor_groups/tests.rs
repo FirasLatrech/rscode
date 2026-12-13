@@ -898,6 +898,11 @@ fn a_tab_dragged_to_the_right_edge_of_the_editor_moves_to_a_new_group_there(cx: 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Tab names as `groups` gives them.
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
 /// A group's tabs as the strip lays them out, by the group's place in the grid.
 fn tab_bounds(workbench: &gpui::Entity<Workbench>, at: usize, cx: &mut VisualTestContext) -> Vec<gpui::Bounds<gpui::Pixels>> {
     workbench.read_with(cx, |workbench, _| {
@@ -928,7 +933,6 @@ fn two_groups_with_tabs<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf,
     std::fs::write(&d, "d").unwrap();
     workbench.update_in(cx, |workbench, window, cx| workbench.open_file(d, true, window, cx));
     cx.run_until_parked();
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     assert_eq!(groups(&workbench, cx), (vec![names(&["a.txt", "b.txt", "c.txt"]), names(&["c.txt", "d.txt"])], 1));
     (dir, workbench, cx)
 }
@@ -941,7 +945,6 @@ fn a_tab_dropped_past_the_last_tab_of_another_group_goes_after_it(cx: &mut TestA
     let (left, right) = (tab_bounds(&workbench, 0, cx), tab_bounds(&workbench, 1, cx));
     let last = left[2];
     drag_tab(right[1].center(), gpui::point(last.right() + gpui::px(60.), last.center().y), cx);
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     assert_eq!(groups(&workbench, cx), (vec![names(&["a.txt", "b.txt", "c.txt", "d.txt"]), names(&["c.txt"])], 0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -955,7 +958,6 @@ fn a_tab_dropped_on_the_right_half_of_the_last_tab_goes_after_it(cx: &mut TestAp
     let last = left[2];
     let target = gpui::point(last.right() - gpui::px(5.), last.center().y);
     drag_tab(right[1].center(), target, cx);
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     assert_eq!(groups(&workbench, cx), (vec![names(&["a.txt", "b.txt", "c.txt", "d.txt"]), names(&["c.txt"])], 0));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -967,7 +969,6 @@ fn a_tab_dropped_on_the_left_half_of_a_later_tab_of_its_group_goes_before_it(cx:
     let (dir, workbench, cx) = two_groups_with_tabs("tab-drop-same-group", cx);
     let left = tab_bounds(&workbench, 0, cx);
     drag_tab(left[0].center(), gpui::point(left[2].left() + gpui::px(5.), left[2].center().y), cx);
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     assert_eq!(groups(&workbench, cx).0, vec![names(&["b.txt", "a.txt", "c.txt"]), names(&["c.txt", "d.txt"])]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -997,5 +998,45 @@ fn the_drop_line_past_an_active_last_tab_is_drawn_over_its_shoulders(cx: &mut Te
     let over: Vec<_> = quads.iter().filter(|quad| quad.order > drawn && quad.bounds.intersects(&line) && quad.content_mask.bounds.intersects(&line) && !quad.background.is_transparent()).map(|quad| quad.bounds).collect();
     assert_eq!(over, vec![], "nothing is painted over the drop line");
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// multiRowEditorTabsControl.ts with `workbench.editor.pinnedTabsOnSeparateRow`: the pinned tabs' bar keeps its drop
+/// line while the other bar is not under the pointer, and a tab dropped past its last tab goes there, pinned
+/// (`sticky: true` at `stickyCount`).
+#[gpui::test]
+fn a_tab_dropped_past_the_last_pinned_tab_on_its_own_row_is_pinned_there(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (dir, workbench, cx) = workbench_with("tab-drop-pinned-row", &["a.txt", "b.txt", "c.txt", "d.txt"], cx);
+    cx.simulate_resize(gpui::size(px(1280.), px(768.)));
+    workbench.update(cx, |workbench, cx| {
+        let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+        workbench.settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+        std::fs::create_dir_all(dir.join("User")).unwrap();
+        std::fs::write(dir.join("User/settings.json"), r#"{ "workbench.editor.pinnedTabsOnSeparateRow": true }"#).unwrap();
+        workbench.reload_changed_settings_files(cx);
+        workbench.editors.stick(0);
+        workbench.editors.stick(1);
+        workbench.editors_changed(cx);
+    });
+    cx.run_until_parked();
+    let (pinned, last) = workbench.read_with(cx, |workbench, _| {
+        let group = workbench.editor_group_id();
+        let (upper, lower) = (workbench.tab_scroll(group, true), workbench.tab_scroll(group, false));
+        (upper.handle.bounds_for_item(1).expect("the pinned tabs' bar"), lower.handle.bounds_for_item(1).expect("the other bar"))
+    });
+    let (from, to) = (last.center(), point(pinned.right() + px(60.), pinned.center().y));
+    cx.simulate_mouse_move(from, None, Modifiers::none());
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    for step in [from + point(px(10.), px(0.)), from + point(px(20.), px(0.)), to - point(px(5.), px(0.)), to] {
+        cx.simulate_mouse_move(step, MouseButton::Left, Modifiers::none());
+    }
+    cx.run_until_parked();
+    let line = cx.debug_bounds("tab-drop-end-line").expect("the drop line shows past the last pinned tab");
+    assert_eq!(line.left(), pinned.right());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(groups(&workbench, cx).0, vec![names(&["a.txt", "b.txt", "d.txt", "c.txt"])]);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.sticky_count()), 3, "the dropped tab is pinned");
     std::fs::remove_dir_all(&dir).unwrap();
 }

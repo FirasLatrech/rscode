@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use font_info::EditorFont;
 
 use super::Workbench;
+use super::editor_groups::TabBar;
 use super::minimap_view::minimap_info;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::terminal_editor::TERMINAL_EDITOR_SCHEME;
@@ -515,6 +516,15 @@ impl Workbench {
         self.setting("workbench.experimental.modernUIEditorTabStyle") == json!("connected")
     }
 
+    /// The tab bar of a row of tabs: the pinned tabs' or the others' with two bars, else the one bar.
+    pub(super) fn tab_bar(&self, upper: bool, wrapped: bool) -> TabBar {
+        match (wrapped, upper) {
+            (false, true) => TabBar::Pinned,
+            (false, false) if self.two_tab_bars() => TabBar::Unpinned,
+            _ => TabBar::All,
+        }
+    }
+
     /// multiRowEditorTabsControl.ts `two-tab-bars`: `workbench.editor.pinnedTabsOnSeparateRow` with both sticky and
     /// other tabs in the group.
     fn two_tab_bars(&self) -> bool {
@@ -816,7 +826,7 @@ impl Workbench {
             })
             .children(lock)
             .children(badge)
-            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, index, cx))
+            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, self.tab_bar(upper, wrapped), index, cx))
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 // Enter or Space on the focused tab opens its editor with the focus.
                 if event.is_keyboard() {
@@ -857,7 +867,7 @@ impl Workbench {
                 tab.child(div().absolute().top(px(close_top)).right(px(close_right)).when(!(active || dirty || sticky || close_focused), |close| close.opacity(0.).group_hover(tab_group.clone(), |close| close.opacity(1.))).child(close))
             });
         // The drop line after the last tab, drawn after the active tab's shoulders.
-        let drop_line = self.tab_drop_end_line(self.editors.id, index, cx);
+        let drop_line = self.tab_drop_end_line(self.editors.id, self.tab_bar(upper, wrapped), index, cx);
         if !active || pill {
             return div().h_full().flex_none().relative().child(tab).children(drop_line);
         }
