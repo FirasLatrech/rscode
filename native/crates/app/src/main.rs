@@ -178,12 +178,6 @@ fn main() -> anyhow::Result<()> {
     }
     let runtime = if args.iter().any(|arg| arg == "--node") { Runtime::Node } else { Runtime::Bun };
     let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
-    let user_data = match flag_value("--user-data-dir") {
-        Some(dir) => PathBuf::from(dir),
-        None => default_user_data()?,
-    };
-    std::fs::create_dir_all(&user_data).with_context(|| format!("creating {}", user_data.display()))?;
-    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     // Packaged (product::BUNDLED_APP) the app files sit beside the binary's folder; run from the
     // checkout they are the VS Code tree (VSCODE_SRC, native/vscode_src.rs).
     #[cfg(target_os = "macos")]
@@ -198,6 +192,13 @@ fn main() -> anyhow::Result<()> {
     };
     let app_root = bundled.unwrap_or_else(|| std::env::var_os("VSCODE_SRC").map_or_else(|| PathBuf::from(env!("VSCODE_SRC")), PathBuf::from));
     product::load(&app_root, product::is_bundled(&app_root));
+    // After the product: the default user data folder is its `dataFolderName`.
+    let user_data = match flag_value("--user-data-dir") {
+        Some(dir) => PathBuf::from(dir),
+        None => default_user_data()?,
+    };
+    std::fs::create_dir_all(&user_data).with_context(|| format!("creating {}", user_data.display()))?;
+    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     if product::is_stable() {
         config::registry::use_stable_quality();
     }
@@ -256,7 +257,7 @@ fn main() -> anyhow::Result<()> {
     perf::mark("code/willLoadExtensions");
     let builtins = scan_system_extensions(&app_root)?;
     perf::mark("code/didScanExtensions");
-    // Artur: user extensions live in ~/.rscode/extensions, the default user data dir's extensions folder.
+    // Artur: user extensions live in <user data>/extensions, `~/<product dataFolderName>/extensions` by default.
     let extensions_folder = flag_value("--extensions-dir").map_or_else(|| user_data.join("extensions"), PathBuf::from);
     configure_unc_access(&user_data, &extensions_folder);
     // code/electron-main/main.ts `initServices` makes the extensions folder; the extensions watcher watches it.
@@ -964,11 +965,35 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 
 fn default_user_data() -> anyhow::Result<PathBuf> {
     let home = home_dir().ok_or_else(|| anyhow::anyhow!("HOME or USERPROFILE is not set"))?;
-    // Artur: all user data lives in ~/.rscode, product.json `dataFolderName`.
-    let dir = home.join(".rscode");
-    move_legacy_user_data(&home.join(".vsrustium"), &dir)?;
+    let name = product::data_folder_name();
+    let dir = user_data_dir(&home, name);
+    if let Some(legacy) = legacy_user_data_dir(&home, name) {
+        move_legacy_user_data(&legacy, &dir)?;
+    }
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Artur: all user data lives in `<home>/<product dataFolderName>` (`~/.rscode`), where upstream keeps the user data
+/// in the OS's application data folder and only the extensions under `dataFolderName` (port/notes.md).
+fn user_data_dir(home: &Path, data_folder_name: &str) -> PathBuf {
+    home.join(data_folder_name)
+}
+
+/// VSRustium's data folder, moved only into the released app's `.rscode`: a build with its own `dataFolderName` never
+/// takes it.
+fn legacy_user_data_dir(home: &Path, data_folder_name: &str) -> Option<PathBuf> {
+    (data_folder_name == ".rscode").then(|| home.join(".vsrustium"))
+}
+
+#[test]
+fn the_user_data_folder_follows_data_folder_name() {
+    let home = Path::new("/home/someone");
+    assert_eq!(user_data_dir(home, ".rscode-firas"), home.join(".rscode-firas"));
+    assert_eq!(legacy_user_data_dir(home, ".rscode-firas"), None);
+    assert_eq!(user_data_dir(home, ".rscode"), home.join(".rscode"));
+    assert_eq!(legacy_user_data_dir(home, ".rscode"), Some(home.join(".vsrustium")));
+    assert_eq!(user_data_dir(home, product::data_folder_name()), home.join(".rscode"));
 }
 
 /// The data folder of VSRustium, the port's name before RSCode, becomes RSCode's on its first start.

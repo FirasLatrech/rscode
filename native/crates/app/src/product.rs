@@ -114,6 +114,12 @@ pub fn name_short() -> &'static str {
     get("nameShort").as_str().expect("port/product.json has nameShort")
 }
 
+/// The data folder's name under the user home, product.json `dataFolderName` (`.rscode` when it has none), so a build
+/// with its own name keeps its state apart from the released app's.
+pub fn data_folder_name() -> &'static str {
+    get("dataFolderName").as_str().filter(|name| !name.is_empty()).unwrap_or(".rscode")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
