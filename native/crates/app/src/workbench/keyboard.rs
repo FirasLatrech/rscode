@@ -408,7 +408,7 @@ impl Workbench {
             return false;
         }
         let blur = cx.observe_window_activation(window, |workbench, window, cx| {
-            if !window.is_window_active() {
+            if !window.is_window_active() && workbench.is_active_project() {
                 workbench.reset_keybinding_hold_mode(cx);
             }
         });

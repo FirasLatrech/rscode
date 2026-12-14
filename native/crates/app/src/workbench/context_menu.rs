@@ -146,7 +146,7 @@ impl Workbench {
         // `menu.onDidBlur` and the window's blur hide the menu; the appearance panel's icon search is inside it.
         let blur = cx.on_focus_out(&focus, window, |workbench, _, window, cx| workbench.hide_context_menu(window, cx));
         let window_deactivated = cx.observe_window_activation(window, |workbench, window, cx| {
-            if !window.is_window_active() {
+            if !window.is_window_active() && workbench.is_active_project() {
                 workbench.hide_context_menu(window, cx);
             }
         });

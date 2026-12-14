@@ -1738,6 +1738,9 @@ impl Workbench {
             cx.notify();
         });
         let window_deactivated = cx.observe_window_activation(window, |workbench, window, cx| {
+            if !workbench.is_active_project() {
+                return;
+            }
             if !window.is_window_active() {
                 workbench.window_lost_focus_auto_save(cx);
             }

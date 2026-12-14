@@ -321,8 +321,9 @@ impl Global for GlobalUnattendedRestart {}
 impl Workbench {
     /// Starts the scheduler with the first window, on macOS only (`isUnattendedRestartSupported`).
     pub(super) fn start_unattended_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_activation(window, |_, window, cx| {
+        cx.observe_window_activation(window, |workbench, window, cx| {
             if !window.is_window_active()
+                && workbench.is_active_project()
                 && let Some(global) = cx.try_global::<GlobalUnattendedRestart>()
             {
                 global.0.clone().update(cx, |this, _| this.scheduler.window_blurred(Instant::now()));
