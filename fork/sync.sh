@@ -24,6 +24,7 @@ set -euo pipefail
 main() {
 	# The repo's node 24 and bun 1.4.5 come first, under launchd too: /opt/homebrew/bin may hold an older bun.
 	export PATH=$HOME/.nvm/versions/node/v24.19.0/bin:$PATH
+	local args="$*"
 	local dry_run=0 prepare_only=0 base_arg='' skip_tests=0 release=0 install=1 force=0
 	while (($#)); do
 		case $1 in
@@ -55,7 +56,7 @@ main() {
 	else
 		exec >>"$log" 2>&1
 	fi
-	say "start: sync.sh $* (pid $$)"
+	say "start: sync.sh $args (pid $$)"
 
 	take_lock "$state/sync.lock"
 
