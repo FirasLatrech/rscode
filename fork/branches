@@ -1,0 +1,9 @@
+# The branches fork/sync.sh merges into firas/main, one per line, in this order, after the base and fork/setup.
+# Each is taken from origin (FirasLatrech/rscode), else the local branch. A branch already in upstream is skipped
+# and the sync log says to remove it here.
+feat/multi-workspace
+fix/data-folder-name
+perf/explorer-key-context
+fix/webview-inspectable-macos13
+fix/about-os-name
+fix/simple-fullscreen
