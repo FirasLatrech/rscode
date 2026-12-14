@@ -7,3 +7,4 @@ perf/explorer-key-context
 fix/webview-inspectable-macos13
 fix/about-os-name
 fix/simple-fullscreen
+fix/blink-inactive-window
