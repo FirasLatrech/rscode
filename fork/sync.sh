@@ -5,9 +5,11 @@
 # with fork/product.json as RSCode Firas.app (ad-hoc signed), check it, install it in ~/Applications and push firas/main
 # to origin. On a merge conflict it opens an issue on origin labelled sync-conflict and leaves the installed app alone.
 #
-# Usage: fork/sync.sh [--dry-run] [--base main|<ref>] [--skip-tests] [--release] [--no-install] [--force]
+# Usage: fork/sync.sh [--dry-run] [--prepare-only] [--base main|<ref>] [--skip-tests] [--release] [--no-install] [--force]
 #   --dry-run     fetch and merge locally only, local branches first (unpushed work too), then put firas/main back
 #                 where it was: no build, install, push or issue
+#   --prepare-only  prepare VS Code 1.150.0 (and, in the firas-main worktree, the built-in extensions and the
+#                 extension host) and stop: no fetch, merge, build, install or push
 #   --base        main for upstream/main, or any ref; default the latest upstream release tag (v*, not -insider)
 #   --skip-tests  skip `cargo gc test -p app`
 #   --release     after the push, create a GitHub release on origin with the zip
@@ -20,10 +22,13 @@
 set -euo pipefail
 
 main() {
-	local dry_run=0 base_arg='' skip_tests=0 release=0 install=1 force=0
+	# The repo's node 24 and bun 1.4.5 come first, under launchd too: /opt/homebrew/bin may hold an older bun.
+	export PATH=$HOME/.nvm/versions/node/v24.19.0/bin:$PATH
+	local dry_run=0 prepare_only=0 base_arg='' skip_tests=0 release=0 install=1 force=0
 	while (($#)); do
 		case $1 in
 			--dry-run) dry_run=1 ;;
+			--prepare-only) prepare_only=1 ;;
 			--base) base_arg=$2; shift ;;
 			--skip-tests) skip_tests=1 ;;
 			--release) release=1 ;;
@@ -53,6 +58,22 @@ main() {
 	say "start: sync.sh $* (pid $$)"
 
 	take_lock "$state/sync.lock"
+
+	if ((prepare_only)); then
+		check_tools
+		ensure_vscode
+		if [[ -e $wt/.git ]]; then
+			cd "$wt"
+			link_upstream
+			say "build-exthost"
+			port/tools/fetch-builtin-extensions
+			bun port/tools/build-exthost
+		else
+			say "no worktree $wt yet: the built-in extensions and the extension host wait for the first sync"
+		fi
+		say "prepared: $vscode"
+		return 0
+	fi
 
 	local repo
 	repo=$(git -C "$fork_dir" rev-parse --path-format=absolute --git-common-dir)
@@ -120,8 +141,9 @@ main() {
 	tag=v$version-firas.$number
 	say "build $tag from $(git rev-parse --short HEAD)"
 
-	ensure_vscode
 	check_tools
+	ensure_vscode
+	link_upstream
 	local slot=port/tools/build-slot
 	if ((!skip_tests)); then
 		say "cargo gc test -p app"
@@ -261,7 +283,7 @@ ensure_vscode() {
 		say "VS Code 1.150.0: pnpm install and compile"
 		(
 			cd "$vscode"
-			VSCODE_SKIP_NODE_VERSION_CHECK=1 npx -y pnpm@12.16.0 install
+			pnpm_install
 			npx -y pnpm@12.16.0 run compile
 		)
 		touch "$vscode/.rscode-firas-ready"
@@ -270,11 +292,37 @@ ensure_vscode() {
 		say "VS Code 1.150.0: Electron app (package-app reads its document types)"
 		(cd "$vscode" && node build/lib/electron.ts)
 	fi
+}
+
+# The prepared VS Code as the current worktree's upstream/, unless it has its own.
+link_upstream() {
 	if [[ ! -e upstream || -L upstream ]]; then
 		ln -sfn "$vscode" upstream
 	else
 		say "using the worktree's own upstream/"
 	fi
+}
+
+# pnpm install in the VS Code tree. GITHUB_TOKEN (else gh's token) lets ripgrep's postinstall download its binary
+# without GitHub's anonymous rate limit (403). fsevents@1.2.13 is an optional dependency whose node-gyp build fails on
+# current macOS and Node: its lines are labelled, and a failure that names only it does not stop the run.
+pnpm_install() {
+	local token=${GITHUB_TOKEN:-}
+	[[ -n $token ]] || token=$(gh auth token 2>/dev/null || true)
+	local out status=0
+	out=$(mktemp)
+	GITHUB_TOKEN=$token VSCODE_SKIP_NODE_VERSION_CHECK=1 npx -y pnpm@12.16.0 install >"$out" 2>&1 || status=$?
+	sed -E '/fsevents|node-gyp|gyp (ERR|info|WARN)/s/^/[optional fsevents@1.2.13, ignored] /' "$out"
+	if ((status)); then
+		# Errors left once the fsevents and gyp lines are set aside: a real failure.
+		if grep -E 'ERR|ELIFECYCLE|error' "$out" | grep -vqE 'fsevents|node-gyp|gyp '; then
+			rm -f "$out"
+			die "pnpm install failed (exit $status)"
+		fi
+		grep -q fsevents "$out" || { rm -f "$out"; die "pnpm install failed (exit $status)"; }
+		say "pnpm install: only the optional fsevents@1.2.13 build failed (exit $status), ignored"
+	fi
+	rm -f "$out"
 }
 
 check_tools() {
