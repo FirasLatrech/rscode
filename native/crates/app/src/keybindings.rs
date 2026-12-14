@@ -906,11 +906,17 @@ fn base_default_keybindings(os: Os) -> &'static (Vec<Item>, Vec<Weighted>) {
     }
 }
 
+/// The fork's own default rules (port/multi-workspace-plan.md M4: the project picker and project switching), on every OS.
+/// They come before the exported table, so an upstream rule on the same key (macOS `list.focusAnyUp` on Ctrl+Alt+P in a
+/// list) still wins where its `when` holds.
+const FORK_TABLE: &str = include_str!("keybindings/default-fork.json");
+
 fn parse_default_table(os: Os) -> (Vec<Item>, Vec<Weighted>) {
+    let fork: Vec<Value> = serde_json::from_str(FORK_TABLE).expect("the fork's default keybindings are JSON");
     let rows: Vec<Value> = serde_json::from_str(default_table(os)).expect("the bundled default keybindings are JSON");
     let mut items = Vec::new();
     let mut weighted = Vec::new();
-    for row in &rows {
+    for row in fork.iter().chain(&rows) {
         let item = rule_item(row, row["key"].as_str().expect("every default row has a key"), true).expect("every default row has a command");
         match row.get("weight").and_then(Value::as_u64) {
             None => items.push(item),

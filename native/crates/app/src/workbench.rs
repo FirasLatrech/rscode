@@ -297,6 +297,7 @@ mod custom_documents;
 mod url_actions;
 pub(crate) mod url_handler;
 mod workspace_actions;
+pub(crate) mod project_picker;
 mod workspace_editing;
 mod workspace_trust_editor;
 mod workspace_trust_view;
@@ -1190,6 +1191,7 @@ impl Workbench {
         workbench.register_workspace_trust_commands();
         workbench.register_workspace_trust_editor_commands();
         workbench.register_host_commands();
+        workbench.register_project_picker_commands();
         workbench.register_activation_error_commands();
         workbench.register_extension_bisect_commands();
         workbench.register_workspace_commands();
@@ -1685,6 +1687,8 @@ impl Workbench {
             .when_some(border, |bar, border| bar.border_b_1().border_color(border))
             .child(center)
             .child(right)
+            // Fork-only (project_picker.rs): the project button after the traffic lights.
+            .when(OS == Os::Macintosh && !auxiliary, |bar| bar.child(self.project_title_button(height, foreground, window, cx).opacity(opacity)))
             // titlebarPart.ts `createContentArea` off macOS: the app icon and the custom menu bar (`title_bar_left`).
             .when(OS != Os::Macintosh, |bar| bar.child(self.title_bar_left(auxiliary, foreground, window, cx).absolute().left_0().top_0().h_full().opacity(opacity)))
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,

@@ -89,7 +89,6 @@ impl WindowRoot {
     }
 
     /// The index of the project the window draws.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the project picker (M4) is its first caller outside the tests"))]
     pub(crate) fn active_index(&self) -> usize {
         self.active
     }
