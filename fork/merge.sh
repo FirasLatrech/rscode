@@ -10,14 +10,21 @@
 # with a note to remove it from fork/branches. On a conflict the merge is aborted, the branch is reported and the
 # remaining branches are still tried, so one run names every conflict; the exit status is then 2.
 #
-# Usage: fork/merge.sh --base <ref> [--remote origin] [--fork-branch fork/setup] [--prefer-local] [--report <file>] [--open-issue <owner/repo>]
+# --rebuild starts firas/main again from the base (a hard reset, origin's firas/main left out) and merges every branch
+# afresh, rerere replaying the recorded resolutions: for a firas/main that a feature branch's rewrite, or an older
+# resolution of the same branches, keeps from merging. rerere replays only the conflicted hunks: a merge that also had
+# to change a file without a conflict (a field another branch now needs) breaks the build until it is redone by hand.
+#
+# Usage: fork/merge.sh --base <ref> [--remote origin] [--fork-branch fork/setup] [--prefer-local] [--rebuild] [--report <file>] [--open-issue <owner/repo>]
 #   --prefer-local  takes a branch from the local one when there is one, else the remote's (a dry run of local work)
 #   --report      appends one "<outcome> <branch>" line per branch, and the conflict details, to <file>
-#   --open-issue  opens (or comments on) an issue labelled sync-conflict per conflicting branch, with gh
+#   --rebuild     resets firas/main to the base and merges everything again (see above)
+#   --open-issue  opens (or comments on) an issue labelled sync-conflict per conflicting branch, with gh; when the
+#                 repository has issues off, or gh fails, the conflict is only logged
 set -euo pipefail
 
 main() {
-	local base='' remote=origin fork_branch=fork/setup report=/dev/null issue_repo=''
+	local base='' remote=origin fork_branch=fork/setup report=/dev/null issue_repo='' rebuild=0
 	prefer_local=0
 	while (($#)); do
 		case $1 in
@@ -25,6 +32,7 @@ main() {
 			--remote) remote=$2; shift 2 ;;
 			--fork-branch) fork_branch=$2; shift 2 ;;
 			--prefer-local) prefer_local=1; shift ;;
+			--rebuild) rebuild=1; shift ;;
 			--report) report=$2; shift 2 ;;
 			--open-issue) issue_repo=$2; shift 2 ;;
 			*) echo "merge.sh: unknown argument $1" >&2; exit 64 ;;
@@ -48,8 +56,18 @@ main() {
 	base_sha=$(git rev-parse --verify "$base^{commit}")
 	conflicts=()
 
+	if ((rebuild)); then
+		echo "rebuild: firas/main reset from $(git rev-parse --short HEAD) to $base ($(git rev-parse --short "$base_sha"))"
+		git reset -q --hard "$base_sha"
+		echo "rebuilt-from $(git rev-parse --short "$base_sha")" >>"$report"
+	fi
+	if [[ -n $issue_repo ]] && [[ $(gh repo view "$issue_repo" --json hasIssuesEnabled --jq .hasIssuesEnabled 2>/dev/null) != true ]]; then
+		echo "issues are off on $issue_repo (or gh cannot read it): conflicts are only logged"
+		issue_repo=''
+	fi
+
 	local remote_main="refs/remotes/$remote/firas/main"
-	if git rev-parse -q --verify "$remote_main" >/dev/null; then
+	if ((!rebuild)) && git rev-parse -q --verify "$remote_main" >/dev/null; then
 		merge_one "$remote/firas/main" "$remote_main" origin
 	fi
 	merge_one "$base" "$base_sha" base
@@ -143,7 +161,10 @@ merge_one() {
 			echo "  no unmerged paths (see the merge output in the log)"
 		fi
 	} >>"$report"
-	[[ -z $issue_repo ]] || open_issue "$name" "$sha" "$head" "$unmerged"
+	if [[ -n $issue_repo ]]; then
+		# A failing gh (network, rights) must not stop the remaining branches: the log keeps the conflict.
+		open_issue "$name" "$sha" "$head" "$unmerged" || echo "  could not open an issue on $issue_repo: the conflict is only logged"
+	fi
 }
 
 open_issue() {
@@ -152,14 +173,15 @@ open_issue() {
 	local body
 	body=$(printf 'Merging `%s` (%s) into `firas/main` (%s) conflicts.\n\nBase: `%s` at %s\n\nConflicting files:\n%s\n\nResolve it in the firas-main worktree: `git merge %s`, fix the files, commit (rerere records the resolution), then run `fork/sync.sh` again. If the branch landed upstream, remove it from `fork/branches`.\n' \
 		"$name" "$sha" "$head" "$base" "$base_sha" "$(echo "${files:-(none listed)}" | sed 's/^/- `/; s/$/`/')" "$name")
-	gh label create sync-conflict --repo "$issue_repo" --color B60205 --description 'firas/main could not merge a branch' --force >/dev/null
-	local number
-	number=$(gh issue list --repo "$issue_repo" --label sync-conflict --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+	gh label create sync-conflict --repo "$issue_repo" --color B60205 --description 'firas/main could not merge a branch' --force >/dev/null || return
+	local number url
+	number=$(gh issue list --repo "$issue_repo" --label sync-conflict --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty") || return
 	if [[ -n $number ]]; then
-		gh issue comment "$number" --repo "$issue_repo" --body "$body" >/dev/null
+		gh issue comment "$number" --repo "$issue_repo" --body "$body" >/dev/null || return
 		echo "  commented on issue #$number"
 	else
-		echo "  opened $(gh issue create --repo "$issue_repo" --label sync-conflict --title "$title" --body "$body")"
+		url=$(gh issue create --repo "$issue_repo" --label sync-conflict --title "$title" --body "$body") || return
+		echo "  opened $url"
 	fi
 }
 

@@ -2,7 +2,7 @@
 
 A personal build of RSCode that follows upstream (`rokartur/rscode`) with a few of the fork's branches merged in. It installs as `~/Applications/RSCode Firas.app`, beside a stock RSCode: its own bundle id (`com.firaslatrach.rscode`), URL protocol (`rscode-firas`) and data folder (`~/.rscode-firas`, once `fix/data-folder-name` reads `dataFolderName`). The in-app updater is off (`updateUrl` is empty); `fork/sync.sh` updates the app.
 
-The branch `firas/main` is upstream's latest release tag (or `upstream/main`) merged with `fork/setup` (this folder) and every branch in `fork/branches`. It only ever moves by merges: no rebase, no force push. Everything the fork adds lives in new files under `fork/` (and `.github/workflows/fork-sync.yml`), so upstream merges never conflict there; `port/product.json` stays upstream's, and `fork/product.json` is merged over it when packaging.
+The branch `firas/main` is upstream's latest release tag (or `upstream/main`) merged with `fork/setup` (this folder) and every branch in `fork/branches`. It moves by merges only (no rebase), except with `fork/sync.sh --rebuild`, which starts it again from the base and replaces origin's copy. Everything the fork adds lives in new files under `fork/` (and `.github/workflows/fork-sync.yml`), so upstream merges never conflict there; `port/product.json` stays upstream's, and `fork/product.json` is merged over it when packaging.
 
 ## Files
 
@@ -20,7 +20,7 @@ fork/sync.sh --base main     # upstream/main instead
 fork/sync.sh --dry-run       # fetch and merge only, local branches first, then firas/main is put back: no build, install, push or issue
 ```
 
-Other options: `--prepare-only` (prepare VS Code 1.150.0, the built-in extensions and the extension host, then stop), `--skip-tests`, `--no-install`, `--release` (a GitHub release on the fork with the zip), `--force` (build even when the tree was already built). The merges happen in the worktree `~/Desktop/rscode-wt/firas-main`, which the first run creates. A run builds only when the merged tree changed since the last good build (`~/.rscode-firas-build/last-built`). The first build also prepares VS Code 1.150.0 in `~/.rscode-firas-build/vscode-1.150.0` (an APFS copy of another checkout's `upstream/` when there is one, then `pnpm install`, `compile` and the Electron app `package-app` reads), which takes a while.
+Other options: `--rebuild` (see "On a conflict"), `--no-push` (leave origin's `firas/main` alone), `--prepare-only` (prepare VS Code 1.150.0, the built-in extensions and the extension host, then stop), `--skip-tests`, `--no-install`, `--release` (a GitHub release on the fork with the zip), `--force` (build even when the tree was already built). The merges happen in the worktree `~/Desktop/rscode-wt/firas-main`, which the first run creates. A run builds only when the merged tree changed since the last good build (`~/.rscode-firas-build/last-built`). The first build also prepares VS Code 1.150.0 in `~/.rscode-firas-build/vscode-1.150.0` (an APFS copy of another checkout's `upstream/` when there is one, then `pnpm install`, `compile` and the Electron app `package-app` reads), which takes a while.
 
 The app is signed ad hoc. If it is running, the script asks it to quit (save your work first: it waits two minutes, then gives up and leaves the old app), swaps the bundle and opens it again. `firas/main` is pushed to origin only after a good build.
 
@@ -55,6 +55,8 @@ fork/sync.sh
 ```
 
 git rerere (`merge.sh` turns it on in the repository's config) records the resolution, and a later merge that rerere resolves completely is committed and the run goes on. Or fix the branch itself (merge upstream into it) and push it.
+
+When the fork has issues turned off, the conflict is only written to the log. If a branch was rewritten, or a branch that grew conflicts with an older merge of it in `firas/main`, run `fork/sync.sh --rebuild`: `firas/main` goes back to the base and every branch is merged again, rerere replaying the resolutions it recorded. rerere replays conflicted hunks only, so a resolution that also changed a file without a conflict has to be redone by hand.
 
 ## Logs
 

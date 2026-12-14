@@ -3,17 +3,22 @@
 # branches merged in. Steps: fetch upstream and origin, merge into firas/main in the worktree
 # ~/Desktop/rscode-wt/firas-main (fork/merge.sh), build when the merged tree changed since the last good build, package
 # with fork/product.json as RSCode Firas.app (ad-hoc signed), check it, install it in ~/Applications and push firas/main
-# to origin. On a merge conflict it opens an issue on origin labelled sync-conflict and leaves the installed app alone.
+# to origin. On a merge conflict it opens an issue on origin labelled sync-conflict (only logs it when the fork has
+# issues off) and leaves the installed app alone.
 #
-# Usage: fork/sync.sh [--dry-run] [--prepare-only] [--base main|<ref>] [--skip-tests] [--release] [--no-install] [--force]
+# Usage: fork/sync.sh [--dry-run] [--prepare-only] [--base main|<ref>] [--rebuild] [--skip-tests] [--release] [--no-install] [--no-push] [--force]
 #   --dry-run     fetch and merge locally only, local branches first (unpushed work too), then put firas/main back
 #                 where it was: no build, install, push or issue
 #   --prepare-only  prepare VS Code 1.150.0 (and, in the firas-main worktree, the built-in extensions and the
 #                 extension host) and stop: no fetch, merge, build, install or push
 #   --base        main for upstream/main, or any ref; default the latest upstream release tag (v*, not -insider)
+#   --rebuild     reset firas/main to the base and merge fork/setup and every branch again, rerere replaying the
+#                 recorded resolutions: when a branch was rewritten, or a merge conflicts with an older merge of the
+#                 same branches; the push then replaces origin's firas/main (--force-with-lease)
 #   --skip-tests  skip `cargo gc test -p app`
 #   --release     after the push, create a GitHub release on origin with the zip
 #   --no-install  build and check the app, leave ~/Applications alone
+#   --no-push     leave origin's firas/main alone (a failed push only warns: the app is installed by then)
 #   --force       build even when the tree was built already
 # Env: RSCODE_FIRAS_WORKTREE (default ~/Desktop/rscode-wt/firas-main), RSCODE_FIRAS_STATE (default
 # ~/.rscode-firas-build), RSCODE_FIRAS_VSCODE (the VS Code 1.150.0 tree, default <state>/vscode-1.150.0),
@@ -26,14 +31,17 @@ main() {
 	export PATH=$HOME/.nvm/versions/node/v24.19.0/bin:$PATH
 	local args="$*"
 	local dry_run=0 prepare_only=0 base_arg='' skip_tests=0 release=0 install=1 force=0
+	rebuild=0 push=1
 	while (($#)); do
 		case $1 in
 			--dry-run) dry_run=1 ;;
 			--prepare-only) prepare_only=1 ;;
 			--base) base_arg=$2; shift ;;
+			--rebuild) rebuild=1 ;;
 			--skip-tests) skip_tests=1 ;;
 			--release) release=1 ;;
 			--no-install) install=0 ;;
+			--no-push) push=0 ;;
 			--force) force=1 ;;
 			-h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 			*) echo "sync.sh: unknown option $1" >&2; exit 64 ;;
@@ -104,11 +112,12 @@ main() {
 	cp "$fork_dir/merge.sh" "$merge_script"
 	: >"$report"
 	local issue_args=() start
+	((!rebuild)) || issue_args+=(--rebuild)
 	start=$(git rev-parse HEAD)
 	if ((dry_run)); then
-		issue_args=(--prefer-local)
+		issue_args+=(--prefer-local)
 	else
-		issue_args=(--open-issue "$origin_repo")
+		issue_args+=(--open-issue "$origin_repo")
 	fi
 	bash "$merge_script" --base "$base" --remote origin --report "$report" "${issue_args[@]}" || status=$?
 	say "merge outcome:"
@@ -124,6 +133,7 @@ main() {
 		return 0
 	fi
 	if ((status)); then
+		((rebuild)) || say "a conflict with an older merge of the same branches (or a rewritten branch): try fork/sync.sh --rebuild"
 		die "merge failed (exit $status): the installed app is unchanged" "$status"
 	fi
 
@@ -377,11 +387,18 @@ install_app() {
 	((!was_running)) || open "$dest"
 }
 
+# A rebuilt firas/main does not descend from origin's: it replaces it, unless origin moved since the fetch.
 push_main() {
-	if git push --quiet origin firas/main; then
+	if ((!push)); then
+		say "--no-push: origin's firas/main is unchanged"
+		return
+	fi
+	local args=(--quiet)
+	((!rebuild)) || args+=(--force-with-lease=firas/main)
+	if git push "${args[@]}" origin firas/main; then
 		say "pushed firas/main to origin"
 	else
-		die "push of firas/main failed"
+		say "warning: the push of firas/main to origin failed"
 	fi
 }
 
