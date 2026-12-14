@@ -53,7 +53,7 @@ impl Workbench {
     /// The macOS title bar's project button, after the traffic lights (12px from the edge in full screen, where they
     /// hide): the active project's name and a chevron, centered in a bar `height` high; a click shows the picker.
     pub(super) fn project_title_button(&self, height: f32, foreground: Rgba, window: &Window, cx: &mut Context<Self>) -> Div {
-        let left = if window.is_fullscreen() { 12. } else { 70. };
+        let left = if crate::full_screen::is_full_screen(window) { 12. } else { 70. };
         let button = div()
             .id("project-picker-button")
             .debug_selector(|| "project-picker-button".into())

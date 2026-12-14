@@ -47,6 +47,7 @@ mod file_actions;
 mod file_icons;
 mod product_icons;
 mod filters;
+mod full_screen;
 mod history;
 mod fuzzy_scorer;
 mod hierarchy_model;
@@ -287,6 +288,7 @@ fn main() -> anyhow::Result<()> {
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
         workbench::accessibility::watch_assistive_apps(cx);
+        full_screen::watch_closed_windows(cx);
         #[cfg(target_os = "linux")]
         webview::pump_gtk(cx);
         // app.ts `macOpenFiles`: AppKit sends the launch's documents before `applicationDidFinishLaunching:`; they take the
@@ -420,6 +422,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let mut prepared = project_open::prepare_project(request, cx)?;
     let (user_data, workspace, backup_folder, extension_tests) = (prepared.user_data.clone(), prepared.workspace.clone(), prepared.backup_folder.clone(), prepared.extension_tests);
     let (new_window_dimensions, window_decorations, ui) = (prepared.new_window_dimensions.clone(), prepared.window_decorations, prepared.ui.take());
+    let simple_full_screen = prepared.simple_full_screen;
     // Same size as the reference capture in port/tools/ref-screenshot, so pixel diffs line up.
     let mut bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
     // A half-point origin (an odd display height, e.g. 1650 px over screen sharing) makes the drawable 1 point taller.
@@ -431,7 +434,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let ui = ui.or_else(|| windows_state::stored_ui_state(&user_data, &location, open_windows.is_empty(), cx).filter(|_| !extension_tests));
     // windowsStateHandler.ts `doGetNewWindowState` for a window without a stored state: `window.newWindowDimensions`.
     let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(WorkbenchWindow::from_any);
-    let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| window.window_bounds()).ok());
+    let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| full_screen::window_bounds(window)).ok());
     let default_bounds = match (new_window_dimensions.as_str(), last_active_bounds) {
         ("maximized", _) => WindowBounds::Maximized(bounds),
         ("fullscreen", _) => WindowBounds::Fullscreen(bounds),
@@ -443,7 +446,16 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     // The workbench draws its own title bar, as the reference does with window.titleBarStyle custom (on Linux the
     // desktop draws it under `native`).
     let titlebar = TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(10.), px(10.))) };
-    let (display_id, window_bounds) = ui.and_then(|ui| windows_state::window_bounds(ui, cx)).map_or((None, default_bounds), |(display, bounds)| (Some(display), bounds));
+    let (display_id, mut window_bounds) = ui.and_then(|ui| windows_state::window_bounds(ui, cx)).map_or((None, default_bounds), |(display, bounds)| (Some(display), bounds));
+    // windowImpl.ts `setFullScreen` from the restored state: simple full screen starts on the open window, GPUI's
+    // `Fullscreen` bounds would open native full screen.
+    let enters_simple_full_screen = match window_bounds {
+        WindowBounds::Fullscreen(bounds) if simple_full_screen => {
+            window_bounds = WindowBounds::Windowed(bounds);
+            true
+        }
+        _ => false,
+    };
     // window.ts `WindowMinimumSize`.
     let window_min_size = Some(size(px(400.), px(270.)));
     let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::product::linux_desktop_name(), focus: !minimized, window_decorations, ..Default::default() };
@@ -453,10 +465,14 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         let active = workbench_root::ActiveProject::default();
         let workbench = prepared.build(active.clone(), window, cx);
         workbench::title_bar_style::refresh_on_decorations_change(window);
+        full_screen::prepare_window(window, simple_full_screen);
         cx.new(|cx| WindowRoot::with_active(workbench, active, Some(window), cx))
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
+    }
+    if enters_simple_full_screen {
+        window.update(cx, |_, window, _| full_screen::set_full_screen(window, true, true))?;
     }
     perf::mark("code/didCreateCodeWindow");
     Ok(window.into())

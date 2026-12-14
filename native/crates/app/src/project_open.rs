@@ -37,6 +37,8 @@ pub(crate) struct PreparedProject {
     pub(crate) extension_tests: bool,
     pub(crate) new_window_dimensions: String,
     pub(crate) window_decorations: Option<gpui::WindowDecorations>,
+    /// `window.nativeFullScreen` off on macOS: the window opens and restores full screen without a Space.
+    pub(crate) simple_full_screen: bool,
     pub(crate) ui: Option<windows_state::UiState>,
     files: workbench::command_line::FilesToOpen,
     development: Option<ExtensionDevelopment>,
@@ -134,6 +136,7 @@ pub(crate) fn prepare_project(request: WindowRequest, cx: &mut App) -> anyhow::R
     let new_window_dimensions = setting("window.newWindowDimensions").and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
     // Linux: `window.titleBarStyle` custom opens the window without the desktop's title bar (title_bar_style.rs).
     let window_decorations = workbench::title_bar_style::window_options_decorations(setting("window.titleBarStyle") == Some(json!("native")));
+    let simple_full_screen = crate::full_screen::uses_simple_full_screen(&setting("window.nativeFullScreen").unwrap_or_default(), &setting("window.nativeTabs").unwrap_or_default());
     // windowsMainService.ts: `--skip-add-to-recently-opened` (cli.ts sets it for the stdin file) and an open's
     // `noRecentEntry` keep them out.
     if !no_recent_entry && !args.iter().any(|arg| arg == "--skip-add-to-recently-opened") {
@@ -176,7 +179,7 @@ pub(crate) fn prepare_project(request: WindowRequest, cx: &mut App) -> anyhow::R
     let color_themes = theme::color_themes(&extensions)?;
     let settings = Arc::new(Mutex::new(settings));
     let keybindings_file = profile.current.keybindings_resource.clone();
-    Ok(PreparedProject { workspace, backup_folder, user_data, extension_tests, new_window_dimensions, window_decorations, ui, files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, cli_profile, args, runtime, app_root, builtins, shared_storage, extensions, developed, user_extensions, proposed_api, storage, application_storage, profile, settings, workspace_trust, theme, file_icons, color_themes, keybindings_file })
+    Ok(PreparedProject { workspace, backup_folder, user_data, extension_tests, new_window_dimensions, window_decorations, simple_full_screen, ui, files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, cli_profile, args, runtime, app_root, builtins, shared_storage, extensions, developed, user_extensions, proposed_api, storage, application_storage, profile, settings, workspace_trust, theme, file_icons, color_themes, keybindings_file })
 }
 
 impl PreparedProject {
