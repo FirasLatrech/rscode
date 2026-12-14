@@ -181,15 +181,16 @@ impl Workbench {
         }
         cx.spawn_in(window, async move |workbench, cx| {
             while let Some(id) = presses.next().await {
-                let ran = workbench.update_in(cx, |workbench, window, cx| {
-                    let Some(binding) = workbench.keybindings.system_wide.pressed(id) else { return };
-                    let (command, args) = (binding.command.clone(), binding.args.clone().into_iter().collect());
-                    let outcome = workbench.execute_command(&command, args, window, cx);
-                    report_failure(outcome, cx);
+                let Ok(binding) = workbench.read_with(cx, |workbench, _| workbench.keybindings.system_wide.pressed(id).map(|binding| (binding.command.clone(), binding.args.clone()))) else { return };
+                let Some((command, args)) = binding else { continue };
+                // The window's active project runs the command: the hotkeys are registered once per window.
+                let _ = cx.update(|window, cx| {
+                    let Some(target) = super::auxiliary_windows::window_workbench(window, cx) else { return };
+                    target.update(cx, |workbench, cx| {
+                        let outcome = workbench.execute_command(&command, args.into_iter().collect(), window, cx);
+                        report_failure(outcome, cx);
+                    });
                 });
-                if ran.is_err() {
-                    return;
-                }
             }
         })
         .detach();

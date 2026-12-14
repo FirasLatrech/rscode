@@ -29,6 +29,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 thread_local! {
     /// dialogMainService.ts's dialog queues: the native message boxes and file panels showing, all on the main thread.
     static OPEN_DIALOGS: Cell<usize> = const { Cell::new(0) };
+    /// How many message boxes were asked for, on the main thread: a project in the background that asks for one comes
+    /// to the front (workbench/project_switch.rs `end_background_call`).
+    static MODAL_REQUESTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many message boxes were asked for so far.
+pub fn modal_requests() -> u64 {
+    MODAL_REQUESTS.get()
 }
 
 /// A native dialog that `has_open_dialogs` counts until it is dropped.
@@ -73,6 +81,7 @@ pub fn show_message_box(window: &Window, in_tests: InTests, level: PromptLevel, 
 /// `show_message_box` with the checkbox's label and its state when the box opens.
 pub fn show_message_box_with_checkbox(window: &Window, in_tests: InTests, level: PromptLevel, message: &str, detail: Option<&str>, buttons: &[&str], checkbox: Option<(&str, bool)>, cx: &App) -> oneshot::Receiver<(usize, bool)> {
     let (sender, receiver) = oneshot::channel();
+    MODAL_REQUESTS.set(MODAL_REQUESTS.get() + 1);
     #[cfg(target_os = "macos")]
     let ns_window = app_kit_window(window);
     #[cfg(target_os = "linux")]
@@ -83,13 +92,16 @@ pub fn show_message_box_with_checkbox(window: &Window, in_tests: InTests, level:
     let native_box = x_window.is_some();
     #[cfg(not(target_os = "linux"))]
     let native_box = true;
-    // Weak: the task waits on the custom dialog's answer, whose sender the workbench holds while the dialog is open.
-    let workbench = crate::workbench::auxiliary_windows::window_workbench(window, cx).map(|workbench| workbench.downgrade());
+    let handle = window.window_handle();
     let (message, detail, checkbox) = (message.to_owned(), detail.map(str::to_owned), checkbox.map(|(label, checked)| (label.to_owned(), checked)));
     let buttons: Vec<String> = buttons.iter().map(|button| button.to_string()).collect();
     // Begun after this update returns: the sheet takes the key window and GPUI's handlers must not run re-entrantly,
     // and the workbench the caller updates can be read for its dialog style only then.
     cx.spawn(async move |cx| {
+        // The window's workbench once this update is over: a project in the background that asks for the box was
+        // brought to the front by then (project_switch.rs `bring_project_to_front`). Weak: the task waits on the custom
+        // dialog's answer, whose sender the workbench holds while the dialog is open.
+        let workbench = gpui::AppContext::update_window(cx, handle, |_, window, cx| crate::workbench::auxiliary_windows::window_workbench(window, cx).map(|workbench| workbench.downgrade())).ok().flatten();
         let style = workbench.as_ref().and_then(|workbench| workbench.read_with(cx, |workbench, _| (workbench.skip_dialogs, workbench.uses_custom_dialogs())).ok());
         let (skip_dialogs, custom) = style.unwrap_or_default();
         if skip_dialogs && in_tests != InTests::Show {

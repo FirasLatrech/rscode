@@ -23,7 +23,10 @@ impl Workbench {
     /// Answers one host request, forwarded or blocking; the reply goes back to the host once the outcome is ready.
     pub fn handle_host_request(&mut self, request: ForwardedRequest, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let Some((path, handle)) = route(request.proxy, &request.method) else { return unknown_method(self, request, window, cx) };
+        // A project in the background answers its host without taking the window's focus (project_switch.rs).
+        let background = self.begin_background_call(window, cx);
         let outcome = handle(self, request, window, cx);
+        self.end_background_call(background, window, cx);
         // After the call, as `BoundModelReferenceCollection.add` cleans up after it adds a reference.
         if path == Path::Blocking {
             self.release_host_models(cx);

@@ -199,6 +199,8 @@ impl PreparedProject {
                 active.set(Some(cx.entity_id()));
             }
             workbench.project.attach(active, cx.entity_id());
+            // A project added in the background starts without taking the window's focus (project_switch.rs).
+            let focused = (!first).then(|| window.focused(cx));
             workbench.sync_app_icon();
             workbench.apply_proxy_settings();
             let window_logs = exthost::session::window_logs_path(&user_data);
@@ -287,6 +289,9 @@ impl PreparedProject {
             perf::mark("code/didRestoreEditors");
             if let Some(url) = &open_url {
                 workbench.open_protocol_url(url, window, cx);
+            }
+            if let Some(focused) = focused {
+                workbench.give_focus_back(focused, window, cx);
             }
             let launch = HostLaunch { process: HostProcess::Runtime(runtime), user_data: user_data.clone() };
             workbench.host_launch = Some(launch.clone());

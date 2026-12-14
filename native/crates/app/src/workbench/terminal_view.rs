@@ -88,7 +88,8 @@ pub struct TerminalView {
     /// The focused cursor blinks (`cursorBlinking` or a program's DECSCUSR) and is in its hidden phase.
     cursor_blinking: bool,
     cursor_blink_off: bool,
-    cursor_blink_running: bool,
+    /// The interval that toggles the blink while a terminal is open and its project is the window's; dropping it stops it.
+    cursor_blink: Option<gpui::Task<()>>,
     /// The Cmd+trackpad zoom's fraction of a step not applied yet.
     pub(super) zoom_remainder: f32,
     /// Set once a terminal was created: `terminalHasBeenCreated`.
@@ -223,7 +224,7 @@ impl TerminalView {
             title_polling: false,
             cursor_blinking: false,
             cursor_blink_off: false,
-            cursor_blink_running: false,
+            cursor_blink: None,
             zoom_remainder: 0.,
             find: super::terminal_find::TerminalFind::new(cx),
             has_been_created: false,
@@ -1049,12 +1050,12 @@ impl Workbench {
     }
 
     /// xterm.js `CursorBlinkStateManager`: the cursor toggles every 600 ms while the focused terminal blinks.
-    fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
-        if self.terminal_view.cursor_blink_running {
+    /// A project in the background has no blink: its cursors draw nothing (project_switch.rs).
+    pub(super) fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_view.cursor_blink.is_some() || self.terminal_view.instances.is_empty() || !self.is_active_project() {
             return;
         }
-        self.terminal_view.cursor_blink_running = true;
-        cx.spawn(async move |workbench, cx| {
+        self.terminal_view.cursor_blink = Some(cx.spawn(async move |workbench, cx| {
             loop {
                 cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
                 let running = workbench.update(cx, |workbench, cx| {
@@ -1063,15 +1064,27 @@ impl Workbench {
                     if view.cursor_blinking {
                         cx.notify();
                     }
-                    view.cursor_blink_running = !view.instances.is_empty();
-                    view.cursor_blink_running
+                    !view.instances.is_empty()
                 });
                 if !matches!(running, Ok(true)) {
                     break;
                 }
             }
-        })
-        .detach();
+            // Ended by itself: the next terminal starts the blink again.
+            let _ = workbench.update(cx, |workbench, _| workbench.terminal_view.cursor_blink = None);
+        }));
+    }
+
+    /// Stops the cursor blink with the cursor shown; the PTYs and their output go on.
+    pub(super) fn stop_cursor_blink(&mut self) {
+        self.terminal_view.cursor_blink = None;
+        self.terminal_view.cursor_blink_off = false;
+    }
+
+    /// Whether the cursor blink's interval runs.
+    #[cfg(test)]
+    pub(super) fn cursor_blink_runs(&self) -> bool {
+        self.terminal_view.cursor_blink.is_some()
     }
 
     fn start_title_poll(&mut self, cx: &mut Context<Self>) {
