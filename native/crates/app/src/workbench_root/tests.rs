@@ -21,7 +21,7 @@ fn new_workbench(cx: &mut Context<Workbench>) -> Workbench {
 fn root_window(cx: &mut TestAppContext) -> (WindowHandle<WindowRoot>, Entity<Workbench>) {
     cx.update(|cx| {
         let workbench = cx.new(new_workbench);
-        let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| WindowRoot::new(workbench.clone()))).unwrap();
+        let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|cx| WindowRoot::new(workbench.clone(), cx))).unwrap();
         (window, workbench)
     })
 }

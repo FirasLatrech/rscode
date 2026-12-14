@@ -21,6 +21,7 @@ use crate::extension_host_start::{HostLaunch, HostProcess, HostStart};
 use crate::languages::Languages;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+use crate::workbench_root::ActiveProject;
 use crate::{
     AppState, CliProfile, VERSION, WindowRequest, add_recently_opened, command_palette, extension_point_messages, file_icons, home_dir, keybindings, main_thread_status_bar,
     menus, output, perf, policy, product, product_icons, save_screenshot, screenshot_step, settings_file_icons, settings_theme, theme, user_data_profile, windows_state, workbench,
@@ -179,8 +180,10 @@ pub(crate) fn prepare_project(request: WindowRequest, cx: &mut App) -> anyhow::R
 }
 
 impl PreparedProject {
-    /// The workbench of the project, made in `window` (the body of `openInBrowserWindow`'s window callback).
-    pub(crate) fn build(self, window: &mut Window, cx: &mut App) -> Entity<Workbench> {
+    /// The workbench of the project, made in `window` (the body of `openInBrowserWindow`'s window callback) as a
+    /// project of the window whose active project `active` names. The window's first project starts the hooks one
+    /// window needs once and becomes the active one; a later one starts in the background.
+    pub(crate) fn build(self, active: ActiveProject, window: &mut Window, cx: &mut App) -> Entity<Workbench> {
         let PreparedProject { files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, cli_profile, args, runtime, app_root, builtins, shared_storage, extensions, developed, user_extensions, proposed_api, storage, application_storage, profile, settings, workspace_trust, theme, file_icons, color_themes, keybindings_file, user_data, workspace, backup_folder, .. } = self;
         perf::mark("code/willStartWorkbench");
         cx.new(|cx| {
@@ -191,8 +194,11 @@ impl PreparedProject {
             let mut workbench = Workbench::new(theme, app_root.clone(), workspace.clone(), languages, settings.clone(), host, cx);
             perf::mark("code/didCreateWorkbench");
             perf::mark("code/didCreateWorkbenchContributions/2");
-            cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
-            workbench::title_bar_style::refresh_on_decorations_change(window);
+            let first = active.get().is_none();
+            if first {
+                active.set(Some(cx.entity_id()));
+            }
+            workbench.project.attach(active, cx.entity_id());
             workbench.sync_app_icon();
             workbench.apply_proxy_settings();
             let window_logs = exthost::session::window_logs_path(&user_data);
@@ -214,7 +220,10 @@ impl PreparedProject {
             workbench.watch_policies(cx);
             workbench.start_file_watcher(cx);
             workbench.start_keybindings_watcher(cx);
-            workbench.start_system_wide_keybindings(window, cx);
+            // The OS hotkeys are registered once per window, by its first project.
+            if first {
+                workbench.start_system_wide_keybindings(window, cx);
+            }
             workbench.register_update_actions(window, cx);
             workbench.set_command_palette_menu(command_palette::menu(&extensions));
             workbench.menus.extend(menus::extension_menus(&extensions));
@@ -262,7 +271,7 @@ impl PreparedProject {
             }
             let restores_parts = files.is_empty();
             workbench.open_command_line_files(files, Some((&resolver_cache, editors_known)), window, cx);
-            if restores_parts && workbench.editors.active().is_some() && window.focused(cx).is_none() {
+            if restores_parts && first && workbench.editors.active().is_some() && window.focused(cx).is_none() {
                 // editorGroupView.ts `restoreEditors`: the active group's restored editor takes the focus unless
                 // something else took it meanwhile.
                 window.focus(&workbench.editor_focus, cx);

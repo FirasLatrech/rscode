@@ -282,6 +282,7 @@ fn main() -> anyhow::Result<()> {
     let (url_sender, mut urls) = futures::channel::mpsc::unbounded::<Vec<String>>();
     application.on_open_urls(move |opened| drop(url_sender.unbounded_send(opened)));
     let no_cli_paths = positional.is_empty() && parsed.strings("folder-uri").is_empty();
+    let added_projects: Vec<PathBuf> = parsed.strings("add-project").into_iter().map(|folder| working_dir.join(folder)).collect();
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
         workbench::accessibility::watch_assistive_apps(cx);
@@ -317,6 +318,10 @@ fn main() -> anyhow::Result<()> {
         if opens_startup && let Err(error) = open_window(startup, cx) {
             eprintln!("{error:#}");
             std::process::exit(1);
+        }
+        if let Some(first) = workbench_windows(cx).into_iter().next() {
+            let requests = added_projects.into_iter().map(|folder| WindowRequest { workspace: Some(Workspace::folder(folder)), ..WindowRequest::default() }).collect();
+            workbench_root::add_projects(first, requests, cx);
         }
         // app.ts `resolveShellEnvironment(..., notifyOnError: true)` once the first window opened: to the focused one.
         if let Some(message) = shell_env_error
@@ -444,8 +449,10 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     perf::mark("code/willOpenNewWindow");
     perf::mark("code/willCreateCodeWindow");
     let window = cx.open_window(options, |window, cx| {
-        let workbench = prepared.build(window, cx);
-        cx.new(|_| WindowRoot::new(workbench))
+        let active = workbench_root::ActiveProject::default();
+        let workbench = prepared.build(active.clone(), window, cx);
+        workbench::title_bar_style::refresh_on_decorations_change(window);
+        cx.new(|cx| WindowRoot::with_active(workbench, active, Some(window), cx))
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;

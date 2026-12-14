@@ -19,7 +19,6 @@ use crate::menus::{Entry, MenuId, MenuItem, Toggled};
 use crate::quick_input::{Entry as PickEntry, Item, Kind, QuickInput};
 use crate::user_data_profile::{ProfileState, UserDataProfilesService, user_files};
 use crate::{CliProfile, WindowRequest};
-use crate::workbench_root::workbench_windows;
 
 /// userDataProfile.ts `registerHelpAction`.
 const PROFILES_HELP_URL: &str = "https://aka.ms/vscode-profiles-help";
@@ -410,11 +409,9 @@ pub(super) fn open_profile_window(profile: CliProfile, cx: &mut App) {
     });
 }
 
-/// `onDidChangeProfiles` in every window.
+/// `onDidChangeProfiles` in every window, in each of its projects.
 fn did_change_profiles(cx: &mut App) {
-    for handle in workbench_windows(cx) {
-        let _ = handle.update(cx, |workbench, window, cx| workbench.on_did_change_profiles(window, cx));
-    }
+    crate::workbench_root::update_every_project(cx, |workbench, window, cx| workbench.on_did_change_profiles(window, cx));
 }
 
 /// `registerNewWindowAction`'s id; upstream's `name.replace('/\s+/', '_')` replaces a literal string, so the name

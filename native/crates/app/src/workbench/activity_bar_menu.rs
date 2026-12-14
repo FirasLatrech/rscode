@@ -18,7 +18,6 @@ use super::side_bar::VIEW_CONTAINERS;
 use super::view_locations::{TESTING_CONTAINER, location_code};
 use crate::commands::Outcome;
 use crate::menus::{MenuAction, MenuId, menu_actions};
-use crate::workbench_root::workbench_windows;
 
 /// compositeBar.ts `CompositeBarModel` items, stored by paneCompositeBar.ts as `{ id, pinned, visible }`.
 const PINNED_CONTAINERS_KEY: &str = "workbench.activity.pinnedViewlets2";
@@ -766,19 +765,17 @@ impl Workbench {
 /// same file takes the written value and draws its bars again.
 fn follow_profile_storage_write(storage: &Arc<Mutex<Storage>>, key: &'static str, value: String, cx: &mut App) {
     let Some(path) = storage.lock().unwrap().path().map(Path::to_path_buf) else { return };
-    for handle in workbench_windows(cx) {
-        let _ = handle.update(cx, |workbench, _, cx| {
-            if Arc::ptr_eq(&workbench.profile_storage, storage) {
-                return;
-            }
-            let mut other = workbench.profile_storage.lock().unwrap();
-            if other.path() == Some(path.as_path()) {
-                other.take_written(key, value.clone());
-                drop(other);
-                cx.notify();
-            }
-        });
-    }
+    crate::workbench_root::update_every_project(cx, |workbench, _, cx| {
+        if Arc::ptr_eq(&workbench.profile_storage, storage) {
+            return;
+        }
+        let mut other = workbench.profile_storage.lock().unwrap();
+        if other.path() == Some(path.as_path()) {
+            other.take_written(key, value.clone());
+            drop(other);
+            cx.notify();
+        }
+    });
 }
 
 #[cfg(test)]
