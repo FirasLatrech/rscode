@@ -17,7 +17,7 @@ The branch `firas/main` is upstream's latest release tag (or `upstream/main`) me
 ```sh
 fork/sync.sh                 # latest upstream release tag
 fork/sync.sh --base main     # upstream/main instead
-fork/sync.sh --dry-run       # fetch and merge only: no build, install, push or issue
+fork/sync.sh --dry-run       # fetch and merge only, local branches first, then firas/main is put back: no build, install, push or issue
 ```
 
 Other options: `--skip-tests`, `--no-install`, `--release` (a GitHub release on the fork with the zip), `--force` (build even when the tree was already built). The merges happen in the worktree `~/Desktop/rscode-wt/firas-main`, which the first run creates. A run builds only when the merged tree changed since the last good build (`~/.rscode-firas-build/last-built`). The first build also prepares VS Code 1.150.0 in `~/.rscode-firas-build/vscode-1.150.0` (an APFS copy of another checkout's `upstream/` when there is one, then `pnpm install`, `compile` and the Electron app `package-app` reads), which takes a while.
@@ -49,12 +49,12 @@ The merge is aborted, the other branches are still tried, and the run stops befo
 
 ```sh
 cd ~/Desktop/rscode-wt/firas-main
-git -c rerere.enabled=true merge <branch>     # resolve the files, then
+git merge <branch>     # resolve the files, then
 git commit --no-edit
 fork/sync.sh
 ```
 
-git rerere records the resolution and replays it on later merges. Or fix the branch itself (merge upstream into it) and push it.
+git rerere (`merge.sh` turns it on in the repository's config) records the resolution, and a later merge that rerere resolves completely is committed and the run goes on. Or fix the branch itself (merge upstream into it) and push it.
 
 ## Logs
 

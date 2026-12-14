@@ -6,7 +6,8 @@
 # to origin. On a merge conflict it opens an issue on origin labelled sync-conflict and leaves the installed app alone.
 #
 # Usage: fork/sync.sh [--dry-run] [--base main|<ref>] [--skip-tests] [--release] [--no-install] [--force]
-#   --dry-run     fetch and merge locally only: no build, install, push or issue
+#   --dry-run     fetch and merge locally only, local branches first (unpushed work too), then put firas/main back
+#                 where it was: no build, install, push or issue
 #   --base        main for upstream/main, or any ref; default the latest upstream release tag (v*, not -insider)
 #   --skip-tests  skip `cargo gc test -p app`
 #   --release     after the push, create a GitHub release on origin with the zip
@@ -80,11 +81,26 @@ main() {
 	local merge_script=$state/merge.sh report=$state/merge-report.txt status=0
 	cp "$fork_dir/merge.sh" "$merge_script"
 	: >"$report"
-	local issue_args=()
-	((dry_run)) || issue_args=(--open-issue "$origin_repo")
+	local issue_args=() start
+	start=$(git rev-parse HEAD)
+	if ((dry_run)); then
+		issue_args=(--prefer-local)
+	else
+		issue_args=(--open-issue "$origin_repo")
+	fi
 	bash "$merge_script" --base "$base" --remote origin --report "$report" "${issue_args[@]}" || status=$?
 	say "merge outcome:"
 	grep -v '^  ' "$report" | sed 's/^/  /'
+	# A dry run may have merged local branches that are not on origin: they must not reach the next real run's push.
+	# rerere keeps what the merges recorded.
+	if ((dry_run)); then
+		local merged_tree
+		merged_tree=$(git rev-parse --short=12 'HEAD^{tree}')
+		git reset -q --hard "$start"
+		say "dry run: merged tree $merged_tree, firas/main put back at $(git rev-parse --short HEAD); no build, install, push or issue"
+		((!status)) || die "merge failed (exit $status)" "$status"
+		return 0
+	fi
 	if ((status)); then
 		die "merge failed (exit $status): the installed app is unchanged" "$status"
 	fi
@@ -94,11 +110,7 @@ main() {
 	[[ ! -f $state/last-built ]] || last_built=$(cat "$state/last-built")
 	if [[ $tree == "$last_built" ]] && ((!force)); then
 		say "nothing changed since the last build (tree ${tree:0:12}): done"
-		((dry_run)) || push_main
-		return 0
-	fi
-	if ((dry_run)); then
-		say "dry run: would build tree ${tree:0:12} (last built ${last_built:0:12}); no build, install, push or issue"
+		push_main
 		return 0
 	fi
 

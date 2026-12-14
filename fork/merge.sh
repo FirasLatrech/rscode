@@ -2,25 +2,29 @@
 # Merges the fork's branches into the checked-out firas/main (run inside that worktree), used by fork/sync.sh on the
 # Mac and by .github/workflows/fork-sync.yml. Order: origin's firas/main (when another machine or CI moved it), the
 # base (an upstream release tag or upstream/main), the fork branch that holds fork/ (fork/setup), then each branch of
-# fork/branches as the merged tree lists it. Merges only, never a rebase or a force push, with git rerere so a
-# conflict resolved once by hand is replayed next time.
+# fork/branches as the merged tree lists it. Merges only, never a rebase or a force push, with git rerere (turned on
+# in the repository's config, so a resolution committed by hand is recorded too): a conflict resolved once is replayed
+# next time, and a merge whose every file rerere resolved is committed and the run goes on.
 #
 # A branch whose commits are already in the base (an ancestor, or `git cherry` finds every patch there) is skipped
 # with a note to remove it from fork/branches. On a conflict the merge is aborted, the branch is reported and the
 # remaining branches are still tried, so one run names every conflict; the exit status is then 2.
 #
-# Usage: fork/merge.sh --base <ref> [--remote origin] [--fork-branch fork/setup] [--report <file>] [--open-issue <owner/repo>]
+# Usage: fork/merge.sh --base <ref> [--remote origin] [--fork-branch fork/setup] [--prefer-local] [--report <file>] [--open-issue <owner/repo>]
+#   --prefer-local  takes a branch from the local one when there is one, else the remote's (a dry run of local work)
 #   --report      appends one "<outcome> <branch>" line per branch, and the conflict details, to <file>
 #   --open-issue  opens (or comments on) an issue labelled sync-conflict per conflicting branch, with gh
 set -euo pipefail
 
 main() {
 	local base='' remote=origin fork_branch=fork/setup report=/dev/null issue_repo=''
+	prefer_local=0
 	while (($#)); do
 		case $1 in
 			--base) base=$2; shift 2 ;;
 			--remote) remote=$2; shift 2 ;;
 			--fork-branch) fork_branch=$2; shift 2 ;;
+			--prefer-local) prefer_local=1; shift ;;
 			--report) report=$2; shift 2 ;;
 			--open-issue) issue_repo=$2; shift 2 ;;
 			*) echo "merge.sh: unknown argument $1" >&2; exit 64 ;;
@@ -35,6 +39,10 @@ main() {
 		echo "merge.sh: the worktree has uncommitted changes or an unfinished merge: commit or clean it first" >&2
 		exit 1
 	fi
+
+	# In the repository's config: the merges below and a conflict resolved by hand later (fork/README.md) both use it.
+	git config rerere.enabled true
+	git config rerere.autoUpdate true
 
 	local base_sha
 	base_sha=$(git rev-parse --verify "$base^{commit}")
@@ -66,10 +74,12 @@ main() {
 	fi
 }
 
-# The branch on the remote, else the local one (a branch not pushed yet), else nothing.
+# The branch on the remote, else the local one (a branch not pushed yet), else nothing; the other way round with
+# --prefer-local.
 resolve() {
-	local ref
-	for ref in "refs/remotes/$remote/$1" "refs/heads/$1"; do
+	local ref refs=("refs/remotes/$remote/$1" "refs/heads/$1")
+	((!prefer_local)) || refs=("refs/heads/$1" "refs/remotes/$remote/$1")
+	for ref in "${refs[@]}"; do
 		if git rev-parse -q --verify "$ref^{commit}" >/dev/null; then
 			echo "$ref"
 			return
@@ -99,7 +109,7 @@ merge_one() {
 	fi
 	local out
 	out=$(mktemp)
-	if git -c rerere.enabled=true -c rerere.autoUpdate=true merge --no-edit -m "Merge $name into firas/main" "$ref" >"$out" 2>&1; then
+	if git merge --no-edit -m "Merge $name into firas/main" "$ref" >"$out" 2>&1; then
 		echo "merged: $name ($(git rev-parse --short "$sha"))"
 		echo "merged $name" >>"$report"
 		rm -f "$out"
@@ -107,8 +117,8 @@ merge_one() {
 	fi
 	local unmerged
 	unmerged=$(git diff --name-only --diff-filter=U)
-	# rerere replayed a recorded resolution for every file: the merge only waits for its commit.
-	if git rev-parse -q --verify MERGE_HEAD >/dev/null && [[ -z $unmerged ]] && git diff --cached --check >/dev/null 2>&1; then
+	# rerere replayed a recorded resolution for every file (autoUpdate staged them): the merge only waits for its commit.
+	if git rev-parse -q --verify MERGE_HEAD >/dev/null && [[ -z $unmerged ]]; then
 		git commit --no-edit -q
 		echo "merged: $name ($(git rev-parse --short "$sha")), conflicts resolved by rerere"
 		echo "merged-rerere $name" >>"$report"
