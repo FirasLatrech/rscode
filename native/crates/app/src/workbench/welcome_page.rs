@@ -1354,6 +1354,13 @@ impl Workbench {
 
 // The step media webview (gettingStartedDetailsRenderer.ts).
 impl Workbench {
+    /// Another project took the window (project_switch.rs): the step media hides until a frame places it.
+    pub(super) fn hide_welcome_media(&self) {
+        if let Some(media) = &self.welcome.media {
+            media.webview.hide();
+        }
+    }
+
     /// Runs each render: the selected step's svg, markdown or video media has its webview while the page shows it.
     fn update_welcome_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wide = f32::from(self.welcome.size.get().width) > 950.;
@@ -1467,6 +1474,8 @@ impl Workbench {
         let Some(media) = &mut self.welcome.media else { return };
         match event.channel.as_str() {
             "webview-ready" => media.webview.did_become_ready(),
+            // A project in the background leaves the window's keyboard alone.
+            "did-focus" if !self.project.is_active() => {}
             "did-focus" => {
                 media.webview.take_keyboard();
                 window.blur(cx);

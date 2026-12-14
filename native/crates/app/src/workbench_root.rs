@@ -19,6 +19,10 @@ pub(crate) struct ProjectSlot {
     active: Option<(ActiveProject, EntityId)>,
     /// What had the focus when another project took the window, given back when this one returns.
     pub(crate) last_focus: Option<FocusHandle>,
+    /// The webview panel the extension host focused while this project was in the background, focused once it is back.
+    pub(crate) pending_webview_focus: Option<String>,
+    /// Whether `Workbench::hide_native_views` hid this project's native views, until `show_native_views`.
+    pub(crate) native_views_hidden: bool,
 }
 
 impl ProjectSlot {
@@ -111,6 +115,13 @@ impl WindowRoot {
         self.active_id.set(Some(new.entity_id()));
         new.update(cx, |workbench, cx| workbench.project_activated(window, cx));
         cx.notify();
+    }
+
+    /// Makes `workbench` the project the window draws, when it is one of this window's.
+    pub(crate) fn activate_project(&mut self, workbench: &Entity<Workbench>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.projects.iter().position(|project| project == workbench) {
+            self.activate(index, window, cx);
+        }
     }
 
     /// Activates the project `step` places after the active one, wrapping around (`rscode.project.next` and

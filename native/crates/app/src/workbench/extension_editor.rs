@@ -170,6 +170,13 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Another project took the window (project_switch.rs): the markdown webviews hide until a frame places them.
+    pub(super) fn hide_extension_editor_webviews(&self) {
+        for (_, webview) in self.extension_editors.iter().filter_map(|editor| editor.webview.as_ref()) {
+            webview.hide();
+        }
+    }
+
     /// Runs each render: the active extension editor's markdown has its webview, the others none.
     pub(super) fn update_extension_editor_webviews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::webview::supported() {
