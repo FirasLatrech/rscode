@@ -15,6 +15,7 @@ use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
 use crate::uri::Uri;
+use crate::workbench_root::workbench_windows;
 
 #[test]
 fn confirm_before_close_asks_always_or_for_keyboard_only() {
@@ -125,7 +126,7 @@ fn reloading_reads_the_workspace_file_its_shutdown_saved(cx: &mut TestAppContext
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.reloadWindow", vec![], window, cx)));
     cx.run_until_parked();
     // The reloaded window replaced this one: read the app's windows.
-    let handles: Vec<_> = cx.cx.update(|cx| cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect());
+    let handles: Vec<_> = cx.cx.update(|cx| workbench_windows(cx));
     let folders: Vec<Vec<PathBuf>> = cx.cx.update(|cx| handles.iter().map(|handle| handle.read(cx).unwrap().workspace().unwrap().folders.iter().map(|folder| folder.fs_path().to_path_buf()).collect()).collect());
     assert_eq!(folders, [vec![dir.join("q")]]);
     std::fs::remove_dir_all(dir).unwrap();

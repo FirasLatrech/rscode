@@ -20,6 +20,7 @@ use super::notebooks::NotebookInput;
 use crate::backups;
 use crate::editor::{OpenEditor, TextDocument};
 use crate::uri::Uri;
+use crate::workbench_root::workbench_windows;
 
 /// `BACKUP_SCHEDULE_DELAYS[AutoSaveMode.OFF]`.
 const BACKUP_DELAY: Duration = Duration::from_millis(1000);
@@ -363,7 +364,7 @@ impl Workbench {
         match reason {
             ShutdownReason::Quit | ShutdownReason::Reload => true,
             ShutdownReason::Close if in_workspace && hot_exit == "onExitAndWindowClose" => true,
-            ShutdownReason::Close => cfg!(not(target_os = "macos")) && cx.windows().into_iter().filter(|handle| handle.downcast::<Workbench>().is_some()).count() <= 1,
+            ShutdownReason::Close => cfg!(not(target_os = "macos")) && workbench_windows(cx).len() <= 1,
             ShutdownReason::Load => in_workspace && hot_exit == "onExitAndWindowClose",
         }
     }

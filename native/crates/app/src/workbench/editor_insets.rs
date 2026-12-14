@@ -115,6 +115,16 @@ impl Workbench {
         }
     }
 
+    /// Another project took the window (project_switch.rs): the insets hide until a frame places them.
+    pub(super) fn hide_editor_insets(&self) {
+        for inset in &self.webview_panels.insets {
+            if let (Some(webview), Some(clip)) = (&inset.webview, &inset.clip) {
+                webview.hide();
+                clip.hide();
+            }
+        }
+    }
+
     /// Runs each render: the insets whose zone shows in the editor get their webview, the others hide.
     pub(super) fn update_editor_insets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let covered = self.webview_covered();

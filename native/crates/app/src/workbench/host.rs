@@ -10,7 +10,7 @@ use config::workspace::Workspace;
 use exthost::Waker;
 use exthost::extension_development::{ExtensionDevelopment, ExtensionHostDebug};
 use futures::channel::oneshot;
-use gpui::{App, Context, Window, WindowHandle};
+use gpui::{App, Context, Window};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel};
 #[cfg(target_os = "macos")]
@@ -27,6 +27,7 @@ use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput};
 #[cfg(not(test))]
 use crate::open_window_or_log;
 use crate::{CliProfile, WindowRequest};
+use crate::workbench_root::{WorkbenchWindow, workbench_windows};
 
 /// Counts `Workbench::relaunch` calls between closing the old window and opening its replacement, so GPUI's
 /// `QuitMode::Default` (`LastWindowClosed` on Linux and Windows) does not quit the app mid-relaunch.
@@ -196,7 +197,7 @@ impl Workbench {
     /// current window, the next one active; the picked one comes to the front and each row's button closes its window.
     fn show_switch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = window.window_handle().window_id();
-        let mut windows: Vec<WindowHandle<Workbench>> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+        let mut windows: Vec<WorkbenchWindow> = workbench_windows(cx);
         windows.sort_by_key(|handle| handle.window_id().as_u64());
         let mut entries = Vec::new();
         let mut active = 0;
@@ -274,7 +275,7 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
     };
     let profile = CliProfile::from_args(&args, launched_from_cli);
     let CommandLine { workspaces, folder_uris, folders_to_add, mut files, new_window, reuse_window } = CommandLine::from_args(&parsed, &cwd);
-    let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|window| window.downcast::<Workbench>());
+    let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(WorkbenchWindow::from_any);
     let setting = |key: &str, cx: &App| last_active.and_then(|handle| handle.read(cx).ok()).map(|workbench| workbench.setting(key));
     // shortcut: a `--folder-uri` opens in a new window, without `window.openFoldersInNewWindow`; reuse a window when a provider-backed folder is common.
     for uri in folder_uris.iter().cloned() {
@@ -344,11 +345,11 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
 /// windowsFinder.ts `findWindowOnFile`: the first workspace window with a folder that holds the file, else the single
 /// folder window nearest above it. Paths compare ignoring case (`extUriBiasedIgnorePathCase` on macOS). A local file is
 /// never inside a folder of another scheme (`isEqualOrParent` compares URIs).
-fn find_window_on_file(file: &Path, cx: &App) -> Option<WindowHandle<Workbench>> {
+fn find_window_on_file(file: &Path, cx: &App) -> Option<WorkbenchWindow> {
     let file = PathBuf::from(file.to_string_lossy().to_lowercase());
     let holds_file = |folder: &Path| file.starts_with(folder.to_string_lossy().to_lowercase());
-    let mut folder_window: Option<(WindowHandle<Workbench>, usize)> = None;
-    for handle in cx.windows().into_iter().filter_map(|window| window.downcast::<Workbench>()) {
+    let mut folder_window: Option<(WorkbenchWindow, usize)> = None;
+    for handle in workbench_windows(cx) {
         let Some(workspace) = handle.read(cx).ok().and_then(|workbench| workbench.workspace()) else { continue };
         let depth = workspace.folders.iter().filter_map(|folder| folder.local_path()).filter(|folder| holds_file(folder)).map(|folder| folder.as_os_str().len()).max();
         match (&workspace.file, depth) {
@@ -402,8 +403,8 @@ pub(super) fn open_window_request(openable: Option<Openable>, mut request: Windo
 
 /// windowsMainService.ts `findWindowOnWorkspaceOrFolder`: the window, other than `skip`, whose folder or
 /// workspace file is `location`.
-pub(super) fn window_on(location: &Path, skip: Option<gpui::AnyWindowHandle>, cx: &App) -> Option<WindowHandle<Workbench>> {
-    let mut windows = cx.windows().into_iter().filter(|handle| Some(*handle) != skip).filter_map(|handle| handle.downcast::<Workbench>());
+pub(super) fn window_on(location: &Path, skip: Option<gpui::AnyWindowHandle>, cx: &App) -> Option<WorkbenchWindow> {
+    let mut windows = cx.windows().into_iter().filter(|handle| Some(*handle) != skip).filter_map(WorkbenchWindow::from_any);
     windows.find(|handle| handle.read(cx).is_ok_and(|workbench| workbench.workspace_location().is_some_and(|open| same_location(&open, location))))
 }
 
@@ -422,7 +423,7 @@ pub(super) fn open_extension_development_host_window(args: &[String], cx: &mut A
     let (parsed, _) = crate::argv::parse_and_validate(args).map_err(anyhow::Error::msg)?;
     let CommandLine { workspaces, files, .. } = CommandLine::from_args(&parsed, &std::env::current_dir()?);
     cx.defer(move |cx| {
-        let mut windows = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>());
+        let mut windows = workbench_windows(cx).into_iter();
         let existing = windows.find(|handle| handle.read(cx).is_ok_and(|workbench| workbench.development.as_ref().is_some_and(|open| open.extension_path == development.extension_path)));
         if let Some(handle) = existing {
             drop(handle.update(cx, |workbench, window, cx| {
@@ -446,7 +447,7 @@ pub(super) fn open_extension_development_host_window(args: &[String], cx: &mut A
 pub(super) fn run_in_extension_development_host(debug_id: &str, command: &'static str, cx: &mut App) {
     let debug_id = debug_id.to_owned();
     cx.defer(move |cx| {
-        let mut windows = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>());
+        let mut windows = workbench_windows(cx).into_iter();
         let found = windows.find(|handle| handle.read(cx).is_ok_and(|workbench| workbench.extension_development && workbench.extension_host_debug.debug_id.as_deref() == Some(debug_id.as_str())));
         let Some(handle) = found else { return };
         drop(handle.update(cx, |workbench, window, cx| workbench.execute_command(command, vec![], window, cx)));
@@ -458,7 +459,7 @@ pub(super) fn run_in_extension_development_host(debug_id: &str, command: &'stati
 pub(super) fn attach_extension_host_session(host_debug: &ExtensionHostDebug, cx: &mut App) {
     let (Some(debug_id), Some(port)) = (host_debug.debug_id.clone(), host_debug.port) else { return };
     cx.defer(move |cx| {
-        let mut windows = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>());
+        let mut windows = workbench_windows(cx).into_iter();
         let found = windows.find(|handle| handle.read(cx).is_ok_and(|workbench| workbench.debug.sessions_including_inactive().iter().any(|session| session.id == debug_id)));
         let Some(handle) = found else { return };
         drop(handle.update(cx, |workbench, window, cx| workbench.attach_session(&debug_id, port, window, cx)));

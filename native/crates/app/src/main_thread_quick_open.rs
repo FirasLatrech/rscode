@@ -45,7 +45,7 @@ pub enum Owner {
     /// `workbench.action.openRecent`: the recently opened entry of each item by handle.
     RecentlyOpened(Vec<Value>),
     /// `workbench.action.switchWindow`: the window of each item by handle.
-    SwitchWindow(Vec<gpui::WindowHandle<crate::workbench::Workbench>>),
+    SwitchWindow(Vec<crate::workbench_root::WorkbenchWindow>),
     /// `workbench.action.localHistory.restoreViaPicker`: the files to pick, by handle.
     LocalHistoryFiles(Vec<crate::local_history::Resource>),
     /// The picked file's local history entries, by handle.

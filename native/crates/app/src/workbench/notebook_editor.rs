@@ -224,6 +224,15 @@ impl Workbench {
         Some((tab.model_id, tab.document().path.to_string_lossy().into_owned()))
     }
 
+    /// Another project took the window (project_switch.rs): the back layers' clips hide, their webviews give the
+    /// keyboard back. The next frame of this project places them again.
+    pub(super) fn hide_notebook_webviews(&self) {
+        for back_layer in self.notebook_views.views.values().filter_map(|view| view.webview.as_ref()) {
+            back_layer.webview.release_keyboard();
+            back_layer.clip.hide();
+        }
+    }
+
     /// Runs each render: the active notebook editor has its webview, the others release theirs, and a covered webview
     /// hides (native views draw over GPUI's quick inputs and menus).
     pub(super) fn update_notebook_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {

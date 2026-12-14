@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
-use gpui::{AppContext, Context, Entity, Global, Task, Window, WindowHandle};
+use gpui::{AppContext, Context, Entity, Global, Task, Window};
 use serde_json::Value;
 use storage::state::FileStorage;
 
@@ -18,6 +18,7 @@ use crate::update::unattended_restart::{Checks, Scheduler, Step};
 use crate::windows_state;
 use crate::terminal::TerminalInstance;
 use crate::terminal::prompt_input::PromptInputState;
+use crate::workbench_root::{WorkbenchWindow, workbench_windows};
 
 /// A participant's answer: the blocker id and, for the log only, what exactly blocks.
 type Blocker = (&'static str, Option<String>);
@@ -320,8 +321,9 @@ impl Global for GlobalUnattendedRestart {}
 impl Workbench {
     /// Starts the scheduler with the first window, on macOS only (`isUnattendedRestartSupported`).
     pub(super) fn start_unattended_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_activation(window, |_, window, cx| {
+        cx.observe_window_activation(window, |workbench, window, cx| {
             if !window.is_window_active()
+                && workbench.is_active_project()
                 && let Some(global) = cx.try_global::<GlobalUnattendedRestart>()
             {
                 global.0.clone().update(cx, |this, _| this.scheduler.window_blurred(Instant::now()));
@@ -411,7 +413,7 @@ impl UnattendedRestart {
     /// `getBlockers`' window and app part: every window's readiness, `getWindowBlockers`, the launch's blockers, and
     /// `update.restartWhenIdle` on in all windows.
     fn evaluate(&mut self, cx: &mut Context<Self>) {
-        let windows: Vec<WindowHandle<Workbench>> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+        let windows: Vec<WorkbenchWindow> = workbench_windows(cx);
         let mut blockers: Vec<Blocker> = self.launch_blockers.iter().map(|id| (*id, None)).collect();
         if windows.is_empty() {
             blockers.push(("window.none", None));
@@ -448,7 +450,7 @@ impl UnattendedRestart {
     /// not reach (port/notes.md Update service); relaunchInBackground is not passed on, as updateService.darwin.ts does not.
     fn restart(&mut self, cx: &mut Context<Self>) {
         windows_state::restore_exactly_on_next_startup(true, cx);
-        let first = cx.windows().into_iter().find_map(|handle| handle.downcast::<Workbench>());
+        let first = cx.windows().into_iter().find_map(WorkbenchWindow::from_any);
         if let Some(handle) = first {
             let _ = handle.update(cx, |_, window, cx| super::update::quit_and_install(window, cx));
         }

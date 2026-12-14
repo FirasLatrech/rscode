@@ -304,6 +304,14 @@ impl Workbench {
             .children(element.map(|element| div().absolute().top_0().left_0().size_full().child(element)))
     }
 
+    /// Another project took the window (project_switch.rs): the panels' webviews hide. GPUI hides an element's view in
+    /// the frames that do not paint it; the others, placed over GPUI's view, stay where they were until hidden here.
+    pub(super) fn hide_webview_panels(&self) {
+        for webview in self.webview_panels.panels.iter().filter_map(|panel| panel.webview.as_ref()) {
+            webview.hide();
+        }
+    }
+
     /// Native views draw over GPUI's layer: a quick input, menu or dialog on top of a webview would be hidden.
     /// shortcut: the webview hides under these overlays, where Electron draws them over its iframe.
     pub(super) fn webview_covered(&self) -> bool {
@@ -313,6 +321,10 @@ impl Workbench {
     /// Runs each render: the active panel's webview exists, the others hide or are released, and a webview
     /// gives the keyboard back once GPUI focused one of its own elements.
     pub(super) fn update_webview_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A project in the background shows no webview: its panels are made, hidden or released when it draws again.
+        if !self.is_active_project() {
+            return;
+        }
         self.update_webview_views();
         self.sync_media_fullscreen();
         let visible_views = self.visible_webview_views();
@@ -487,6 +499,10 @@ impl Workbench {
             let bytes = self.host.read_file(read.resource);
             return cx.spawn(async move |_, _| (read.respond)(bytes.await.ok().and_then(Result::ok))).detach();
         }
+        // The hidden webviews of a project in the background move neither the window's focus nor its keys.
+        if !self.is_active_project() && matches!(event.channel.as_str(), "did-focus" | "did-keydown" | "find-focus" | "find-hidden" | "did-context-menu") {
+            return;
+        }
         if event.id.starts_with("extension-editor-") {
             return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
         }
@@ -628,6 +644,11 @@ impl Workbench {
 
     /// Focuses the panel's webview, or does once it is created on the next render.
     pub(super) fn focus_webview_panel(&mut self, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A project in the background leaves the window's keyboard alone: the panel takes it once the project is back.
+        if !self.is_active_project() {
+            self.project.pending_webview_focus = Some(handle.to_owned());
+            return;
+        }
         self.update_webview_panels(window, cx);
         // An element's view takes the keyboard with its own focus handle; another takes it from a blurred GPUI.
         match self.webview_panel_mut(handle).and_then(|panel| panel.webview.as_ref()).and_then(|webview| webview.focus_handle(cx)) {

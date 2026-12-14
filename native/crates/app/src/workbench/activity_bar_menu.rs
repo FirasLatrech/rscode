@@ -765,19 +765,17 @@ impl Workbench {
 /// same file takes the written value and draws its bars again.
 fn follow_profile_storage_write(storage: &Arc<Mutex<Storage>>, key: &'static str, value: String, cx: &mut App) {
     let Some(path) = storage.lock().unwrap().path().map(Path::to_path_buf) else { return };
-    for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()) {
-        let _ = handle.update(cx, |workbench, _, cx| {
-            if Arc::ptr_eq(&workbench.profile_storage, storage) {
-                return;
-            }
-            let mut other = workbench.profile_storage.lock().unwrap();
-            if other.path() == Some(path.as_path()) {
-                other.take_written(key, value.clone());
-                drop(other);
-                cx.notify();
-            }
-        });
-    }
+    crate::workbench_root::update_every_project(cx, |workbench, _, cx| {
+        if Arc::ptr_eq(&workbench.profile_storage, storage) {
+            return;
+        }
+        let mut other = workbench.profile_storage.lock().unwrap();
+        if other.path() == Some(path.as_path()) {
+            other.take_written(key, value.clone());
+            drop(other);
+            cx.notify();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -792,6 +790,7 @@ mod tests {
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::menus::MenuAction;
+    use crate::workbench_root::WorkbenchWindow;
     use crate::theme::load_theme;
     use crate::workbench::Workbench;
 
@@ -855,7 +854,7 @@ mod tests {
         assert_eq!(right_click_activity_bar(&workbench, cx)[0], ("Explorer".to_owned(), false, true, Some(keys[0].to_owned())), "the last pinned container stays");
     }
 
-    fn window_on_profile_storage(cx: &mut TestAppContext, file: &Path) -> gpui::WindowHandle<Workbench> {
+    fn window_on_profile_storage(cx: &mut TestAppContext, file: &Path) -> WorkbenchWindow {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
         let file = file.to_owned();
@@ -865,6 +864,7 @@ mod tests {
             workbench.restore_profile_state(storage.clone(), storage);
             workbench
         })
+        .into()
     }
 
     /// activitybarPart.test.ts 'a bar follows changes of its pinned view containers before extensions are registered':

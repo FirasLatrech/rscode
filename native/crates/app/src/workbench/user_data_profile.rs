@@ -409,11 +409,9 @@ pub(super) fn open_profile_window(profile: CliProfile, cx: &mut App) {
     });
 }
 
-/// `onDidChangeProfiles` in every window.
+/// `onDidChangeProfiles` in every window, in each of its projects.
 fn did_change_profiles(cx: &mut App) {
-    for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()) {
-        let _ = handle.update(cx, |workbench, window, cx| workbench.on_did_change_profiles(window, cx));
-    }
+    crate::workbench_root::update_every_project(cx, |workbench, window, cx| workbench.on_did_change_profiles(window, cx));
 }
 
 /// `registerNewWindowAction`'s id; upstream's `name.replace('/\s+/', '_')` replaces a literal string, so the name

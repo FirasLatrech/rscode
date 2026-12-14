@@ -18,6 +18,7 @@ use super::Workbench;
 use super::context_menu::{LayoutAnchorPosition, layout2d};
 use crate::commands::Outcome;
 use crate::ps::{self, ProcessItem};
+use crate::workbench_root::workbench_windows;
 
 /// `OpenProcessExplorer.STATE_KEY` in StorageScope.APPLICATION.
 const STATE_KEY: &str = "workbench.processExplorerWindowState";
@@ -514,8 +515,7 @@ impl ProcessExplorer {
                 let Some(row) = self.rows().into_iter().find(|row| row.id == RowId::Process(pid)) else { return };
                 let config = attach_config(pid, &row.cmd);
                 let Some(workbench) = self.workbench.upgrade() else { return };
-                let windows = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>());
-                let Some(handle) = windows.into_iter().find(|handle| handle.entity(cx).is_ok_and(|entity| entity == workbench)) else { return };
+                let Some(handle) = workbench_windows(cx).into_iter().find(|handle| handle.entity(cx).is_ok_and(|entity| entity == workbench)) else { return };
                 let _ = handle.update(cx, |workbench, window, cx| drop(workbench.execute_command("debug.startFromConfig", vec![config], window, cx)));
             }
         }

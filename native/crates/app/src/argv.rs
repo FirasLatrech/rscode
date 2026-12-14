@@ -248,6 +248,8 @@ pub const OPTIONS: &[Opt] = &[
     string("screenshot"),
     string("screenshot-keys"),
     string("screenshot-input"),
+    // Fork-only: a folder opened as another project of the first window (workbench_root.rs `add_projects`).
+    strings("add-project"),
     strings("_"),
 ];
 

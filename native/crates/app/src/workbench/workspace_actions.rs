@@ -418,7 +418,7 @@ impl Workbench {
     pub fn watch_recently_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recently_opened_changed(window, cx);
         cx.observe_window_activation(window, |workbench, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && workbench.is_active_project() {
                 workbench.recently_opened_changed(window, cx);
             }
         })

@@ -116,6 +116,7 @@ pub(crate) mod perf_view;
 mod proxy_auth;
 mod user_activity;
 mod process_explorer;
+mod project_switch;
 mod views_welcome;
 mod welcome_page;
 pub mod walkthrough_part;
@@ -638,6 +639,8 @@ pub struct Workbench {
     /// Custom dialogs, the shown one first.
     dialogs: Vec<dialog_view::ShownDialog>,
     lifecycle: lifecycle::Lifecycle,
+    /// Its place among the projects of its window (workbench_root.rs).
+    pub(crate) project: crate::workbench_root::ProjectSlot,
     text_file_editor_tracker: text_file_editor_tracker::TextFileEditorTracker,
     banner: banner::Banner,
     pub debug: debug_service::DebugService,
@@ -1034,6 +1037,7 @@ impl Workbench {
             recently_opened: Default::default(),
             dialogs: Vec::new(),
             lifecycle: Default::default(),
+            project: Default::default(),
             text_file_editor_tracker: Default::default(),
             debug: Default::default(),
             debug_view: debug_view::DebugView::new(cx),
@@ -1215,6 +1219,7 @@ impl Workbench {
         workbench.register_testing_commands();
         workbench.register_testing_peek_commands();
         workbench.register_menubar_commands();
+        workbench.register_project_commands();
         // Keybindings resolve before the focused element sees the key, and with nothing focused too.
         let entity = cx.entity().downgrade();
         cx.intercept_keystrokes(move |event, window, cx| {

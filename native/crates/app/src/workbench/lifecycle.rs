@@ -3,7 +3,7 @@
 //! then the "Do you want to save" confirm), the Quit menu's `confirmBeforeQuit` (menubar.ts), then the shutdown.
 
 use futures::channel::oneshot;
-use gpui::{App, AsyncApp, AsyncWindowContext, Context, PromptLevel, WeakEntity, Window, WindowHandle};
+use gpui::{App, AsyncApp, AsyncWindowContext, Context, PromptLevel, WeakEntity, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -11,6 +11,7 @@ use super::actions::{file_names_message, save_confirm_text};
 use crate::commands::Outcome;
 use crate::dialog;
 use crate::windows_state::{self, LastClosedWindow, NextExactRestore, WindowState};
+use crate::workbench_root::{WorkbenchWindow, workbench_windows};
 
 /// `ShutdownReason`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,7 +100,7 @@ impl Workbench {
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shutdown(ShutdownReason::Close, window, cx, |workbench, window, cx| {
-            if cx.windows().into_iter().filter(|handle| handle.downcast::<Workbench>().is_some()).count() == 1 {
+            if workbench_windows(cx).len() == 1 {
                 let state = workbench.window_state(window, cx);
                 cx.set_global(LastClosedWindow(Some(state)));
             }
@@ -185,7 +186,7 @@ impl Workbench {
 /// True when the app quits.
 pub(super) async fn quit_all_windows(cx: &mut AsyncWindowContext) -> bool {
     let windows = cx.update(|_, cx| {
-        let mut windows: Vec<WindowHandle<Workbench>> = cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()).collect();
+        let mut windows: Vec<WorkbenchWindow> = workbench_windows(cx);
         windows.sort_by_key(|handle| handle.window_id().as_u64());
         windows
     });
@@ -198,7 +199,7 @@ pub(super) async fn quit_all_windows(cx: &mut AsyncWindowContext) -> bool {
     // An app update, not `cx.update`: a window update checks this window out, and `handle.update` of it fails.
     AsyncApp::update(cx, |cx| {
         save_windows_state(cx);
-        for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()) {
+        for handle in workbench_windows(cx) {
             let _ = handle.update(cx, |workbench, _, _| workbench.delete_wait_markers());
         }
         cx.quit();
@@ -213,7 +214,7 @@ fn save_windows_state(cx: &mut App) {
     let exact = cx.try_global::<NextExactRestore>().and_then(|next| next.0);
     let mut active = None;
     let mut opened = Vec::new();
-    for handle in cx.windows().into_iter().filter_map(|handle| handle.downcast::<Workbench>()) {
+    for handle in workbench_windows(cx) {
         let _ = handle.update(cx, |workbench, window, cx| {
             if workbench.extension_development {
                 return;

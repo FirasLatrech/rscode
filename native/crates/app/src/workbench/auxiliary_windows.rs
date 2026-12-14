@@ -95,8 +95,11 @@ impl Render for AuxiliaryWindow {
     }
 }
 
-/// The workbench of a window: its root, or the one that drew an editor window.
+/// The workbench of a window: its root's active project, its root, or the one that drew an editor window.
 pub(crate) fn window_workbench(window: &Window, cx: &App) -> Option<Entity<Workbench>> {
+    if let Some(Some(root)) = window.root::<crate::workbench_root::WindowRoot>() {
+        return Some(root.read(cx).active_project().clone());
+    }
     if let Some(Some(workbench)) = window.root::<Workbench>() {
         return Some(workbench);
     }
