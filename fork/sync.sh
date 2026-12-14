@@ -355,7 +355,11 @@ verify_app() {
 	# app-smoke checks the language servers with timeout(1), which macOS has only with coreutils.
 	if command -v timeout >/dev/null; then
 		say "app-smoke"
-		APP=$app VSCODE_SRC=$vscode port/tools/app-smoke || die "app-smoke failed: the installed app is unchanged"
+		# Its encoding test runs `env PATH=/usr/bin:/bin timeout ...`, where Homebrew's timeout is not found: a copy
+		# names it by its full path. The copy runs from the worktree, as app-smoke reads port/ from the current folder.
+		local smoke=$state/app-smoke
+		sed "s|PATH=/usr/bin:/bin timeout |PATH=/usr/bin:/bin $(command -v timeout) |" port/tools/app-smoke >"$smoke"
+		APP=$app VSCODE_SRC=$vscode bash "$smoke" || die "app-smoke failed: the installed app is unchanged"
 	else
 		say "warning: app-smoke skipped, it needs timeout(1) (brew install coreutils)"
 	fi
