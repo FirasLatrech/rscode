@@ -12,6 +12,7 @@ use gpui::{AnyElement, Context, Div, Window, canvas, div, prelude::*, px};
 
 use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
+use super::super::editor_groups::TabBar;
 use super::{TabRow, WRAPPED_TAB_ROW_HEIGHT};
 
 #[cfg(test)]
@@ -215,7 +216,7 @@ impl Workbench {
                     .h(px(row_height))
                     .flex()
                     .children(range.map(|index| self.measured_tab(index, index == active, row(index), cuts[index], window, cx)))
-                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, window, cx)))
+                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, TabBar::All, window, cx)))
                     .into_any_element()
             })
             .collect();
@@ -233,6 +234,7 @@ impl Workbench {
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
             .children(bottom_line)
             .children(rows);
+        let strip = self.tab_bar_drop(strip, group, TabBar::All, cx);
         // connectedEditorTabs.css `.wrapping > .editor-toolbars`: one wrapped row high, 1px above the strip's bottom.
         let actions = actions.map(|actions| actions.absolute().right_0().bottom(px(if connected { 1. } else { 0. })).h(px(WRAPPED_TAB_ROW_HEIGHT)));
         let (strip, actions) = self.measure_tab_strip(strip, actions, height);

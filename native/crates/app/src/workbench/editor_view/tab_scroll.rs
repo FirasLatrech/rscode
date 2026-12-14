@@ -111,13 +111,9 @@ impl Workbench {
         let last = active + 1 == tabs.end;
         let (measured, laid_out) = (scroll.clone(), scroll.clone());
         let place = if upper { AddTabPlace::UpperBar } else { AddTabPlace::AfterLastTab { gap: 0. } };
-        let add_tab = self.add_tab_button(group, place, window, cx);
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
+        let bar = self.tab_bar(upper, false);
+        let add_tab = self.add_tab_button(group, place, bar, window, cx);
+        self.tab_bar_drop(div().relative().flex_1().min_w_0().h_full().flex(), group, bar, cx)
             .child(canvas(move |bounds, _, _| measured.area_width.set(f32::from(bounds.size.width)), |_, _, _, _| {}).absolute().size_full())
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
             .child(div().flex_none().h_full().flex().children((tabs.start..fixed).map(|index| self.measured_tab(index, index == active, row(index), None, window, cx))))

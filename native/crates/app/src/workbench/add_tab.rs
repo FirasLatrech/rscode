@@ -60,7 +60,7 @@ impl Workbench {
     }
 
     /// The `+` after the last tab, while `MenuId.EditorTabsBarAddTab` has entries (`workbench.editor.newTabButton`).
-    pub(super) fn add_tab_button(&self, group: u32, place: AddTabPlace, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn add_tab_button(&self, group: u32, place: AddTabPlace, bar: super::editor_groups::TabBar, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let context = self.key_context(window);
         if menu_actions(&self.menus, MenuId::EditorTabsBarAddTab, &context).is_empty() {
             return None;
@@ -122,7 +122,7 @@ impl Workbench {
                 .child(button)
                 .child(measure)
                 .child(indicator)
-                .on_drop(cx.listener(move |workbench, dragged: &super::editor_groups::DraggedTab, window, cx| workbench.drop_tab_at_end(dragged, group, window, cx))),
+                .on_drop(cx.listener(move |workbench, dragged: &super::editor_groups::DraggedTab, window, cx| workbench.drop_tab_at_end(dragged, group, bar, window, cx))),
         )
     }
 
