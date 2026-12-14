@@ -65,21 +65,32 @@ fn os_properties() -> (String, String, String) {
     (machine.os_type, machine.arch, machine.release)
 }
 
-/// `IOSProperties` as Node's `os` gives them: type, arch and release.
+/// `IOSProperties` as Node's `os` gives them: type, arch and release (nativeHostMainService.ts `getOSProperties`).
 #[cfg(unix)]
 fn os_properties() -> (String, String, String) {
-    // SAFETY: uname fills the zeroed struct with NUL-terminated strings.
-    let release = unsafe {
+    // SAFETY: uname only writes into the struct it is given, here a zeroed one that outlives the call.
+    let name = unsafe {
         let mut name: libc::utsname = std::mem::zeroed();
         libc::uname(&mut name);
-        std::ffi::CStr::from_ptr(name.release.as_ptr()).to_string_lossy().into_owned()
+        name
+    };
+    unix_os_properties(&name.sysname, &name.release)
+}
+
+/// Node's `os.type()` and `os.release()` are uname's `sysname` and `release` as they are (`Darwin`, `Linux`,
+/// `FreeBSD`); `os.arch()` is the arch Node was built for.
+#[cfg(unix)]
+fn unix_os_properties(sysname: &[libc::c_char], release: &[libc::c_char]) -> (String, String, String) {
+    let field = |chars: &[libc::c_char]| {
+        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     };
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x64",
         other => other,
     };
-    ("Darwin".into(), arch.into(), release)
+    (field(sysname), arch.into(), field(release))
 }
 
 /// `createNativeAboutDialogDetails`: the version, commit, date and OS.
@@ -109,6 +120,16 @@ mod tests {
         let release = crate::product::get("release").as_u64().unwrap();
         assert_eq!(lines[0], format!("Version: 1.150.0.{release}"));
         assert_eq!(&lines[1..], ["Commit: Unknown", "Date: Unknown", "OS: Test OS test-arch 1.0"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn about_dialog_os_is_uname_sysname_and_release() {
+        let chars = |text: &str| text.bytes().chain([0]).map(|b| b as libc::c_char).collect::<Vec<_>>();
+        let (os_type, _, release) = unix_os_properties(&chars("Linux"), &chars("7.3.8-300.fc45.x86_64"));
+        assert_eq!((os_type.as_str(), release.as_str()), ("Linux", "7.3.8-300.fc45.x86_64"));
+        let expected = if cfg!(target_os = "macos") { "Darwin" } else if cfg!(target_os = "linux") { "Linux" } else { return };
+        assert_eq!(os_properties().0, expected);
     }
 
     #[gpui::test]
