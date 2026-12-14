@@ -1,0 +1,5 @@
+[
+{"key":"ctrl+alt+p","command":"rscode.project.showPicker"},
+{"key":"ctrl+alt+]","command":"rscode.project.next"},
+{"key":"ctrl+alt+[","command":"rscode.project.previous"}
+]

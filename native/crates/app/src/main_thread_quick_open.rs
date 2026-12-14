@@ -46,6 +46,8 @@ pub enum Owner {
     RecentlyOpened(Vec<Value>),
     /// `workbench.action.switchWindow`: the window of each item by handle.
     SwitchWindow(Vec<crate::workbench_root::WorkbenchWindow>),
+    /// `rscode.project.showPicker`: what accepting each item does, by handle.
+    ProjectPicker(Vec<crate::workbench::project_picker::ProjectPick>),
     /// `workbench.action.localHistory.restoreViaPicker`: the files to pick, by handle.
     LocalHistoryFiles(Vec<crate::local_history::Resource>),
     /// The picked file's local history entries, by handle.
@@ -270,6 +272,7 @@ impl Workbench {
             Owner::ImageZoom => self.image_zoom_picker_event(id, event, window, cx),
             Owner::RecentlyOpened(_) => self.recently_opened_event(id, event, window, cx),
             Owner::SwitchWindow(_) => self.switch_window_event(id, event, window, cx),
+            Owner::ProjectPicker(_) => self.project_picker_event(id, event, window, cx),
             Owner::LocalHistoryFiles(_) => self.local_history_files_event(id, event, window, cx),
             Owner::LocalHistoryEntries(..) => self.local_history_entries_event(id, event, window, cx),
             Owner::LocalHistoryCreate(_) => self.create_local_history_entry_event(id, event, window, cx),
