@@ -160,8 +160,9 @@ impl Workbench {
             self.screen_reader_mode_changed(cx);
         }
         let optimized = self.is_screen_reader_optimized();
-        if let Some(tree) = self.folder.as_mut() {
+        if let Some(tree) = self.folder.as_mut().filter(|tree| tree.screen_reader_optimized != optimized) {
             tree.screen_reader_optimized = optimized;
+            tree.invalidate_rows();
         }
         self.line_signals(cx);
     }

@@ -801,6 +801,8 @@ impl Workbench {
         // explorerService.ts `onDidChangeFiles`: the tree reads the disk as it draws, so a file added to or deleted
         // from a folder it shows draws it again.
         if let Some(tree) = self.folder.as_ref() {
+            // A `.gitignore` edit or a folder's change lists the rows again for `key_context` too.
+            tree.invalidate_rows();
             let shown = |folder: &Path| tree.is_expanded(folder) || tree.workspace.folders.iter().any(|root| root.fs_path() == folder);
             if changes.iter().any(|change| change.kind != ChangeType::Updated && change.path.parent().is_some_and(shown)) {
                 cx.notify();

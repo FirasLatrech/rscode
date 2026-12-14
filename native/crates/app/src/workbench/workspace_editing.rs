@@ -244,6 +244,7 @@ impl Workbench {
         let uri = |folder: &WorkspaceFolder| folder.uri().to_string(false);
         let first_changed = tree.workspace.folders.first().map(uri) != workspace.folders.first().map(uri);
         tree.workspace = workspace.clone();
+        tree.invalidate_rows();
         self.host.send_workspace_data(&workspace);
         self.configuration_changed(change, before, cx);
         // configuration.ts `onDidChangeWorkspaceFolders`: the added folders' settings migrate too.

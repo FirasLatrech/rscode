@@ -360,15 +360,15 @@ impl Workbench {
         context.insert("listSupportsMultiselect".into(), json!(true));
         context.insert("listHasSelectionOrFocus".into(), json!(tree.focused.is_some() || !tree.selected.is_empty()));
         context.insert("listDoubleSelection".into(), json!(tree.selected.len() == 2));
-        // Every `key_context` reads these keys, a few per frame: only the rows on the way to the focused one are listed.
-        let rows = tree.focused.as_ref().map(|focused| tree.rows_to(focused)).unwrap_or_default();
-        let focused_index = tree.focused.as_ref().and_then(|focused| rows.iter().position(|row| row.path == *focused));
-        if let Some(index) = focused_index {
-            let row = &rows[index];
+        // listService.ts `updateCollapseContextKeys`: from the rows the tree last listed, as this runs several times a
+        // frame and must not read the disk (rscode#359).
+        let focused_row = tree.focused_row();
+        if let Some(focused_row) = &focused_row {
+            let row = &focused_row.row;
             let collapsible = row.is_dir || row.has_nests;
             context.insert("treeElementCanCollapse".into(), json!(collapsible && row.expanded));
             context.insert("treeElementCanExpand".into(), json!(collapsible && !row.expanded));
-            context.insert("treeElementHasChild".into(), json!(rows.get(index + 1).is_some_and(|child| child.depth > row.depth)));
+            context.insert("treeElementHasChild".into(), json!(focused_row.has_child));
             context.insert("treeElementHasParent".into(), json!(row.depth > 1));
         }
         // Without a focused row the keys describe the last workspace folder, a root.
@@ -376,7 +376,8 @@ impl Workbench {
         let Some(stat) = tree.focused.clone().or_else(|| tree.workspace.folders.last().map(|folder| folder.fs_path().to_path_buf())) else { return };
         let is_root = tree.focused.is_none() || tree.is_root(&stat);
         context.insert("explorerResourceIsRoot".into(), json!(is_root));
-        context.insert("explorerResourceIsFolder".into(), json!(is_root || tree.is_folder(&stat)));
+        let is_folder = || focused_row.as_ref().map_or_else(|| tree.is_folder(&stat), |focused| focused.row.is_dir);
+        context.insert("explorerResourceIsFolder".into(), json!(is_root || is_folder()));
         // explorerView.ts `setContextKeys`: the ids of the editors that can open the focused resource.
         // As `file`: Open With of a focused item opens its `file` side (`resource_for_command`), so the ids match its picker.
         if let Some(focused) = &tree.focused {
@@ -391,7 +392,7 @@ impl Workbench {
         context.insert("explorerResourceMoveableToTrash".into(), json!(tree.focused.is_some() && tree.is_local(&stat) && self.setting("files.enableTrash") == json!(true)));
         context.insert("explorerResourceCut".into(), json!(tree.cut && !tree.clipboard.is_empty()));
         context.insert("fileCopied".into(), json!(tree.file_copied));
-        let navigation = focused_index.and_then(|index| tree.navigation(&rows[index]));
+        let navigation = focused_row.as_ref().and_then(|focused| tree.navigation(&focused.row));
         context.insert("explorerViewletCompressedFocus".into(), json!(navigation.is_some()));
         self.explorer_find_context(context);
         if let Some(navigation) = navigation {
@@ -459,7 +460,12 @@ impl Workbench {
     pub(super) fn update_setting(&mut self, key: &str, value: Value) {
         let mut settings = self.settings.lock().unwrap();
         match settings.update_value_derived(key, Some(&value)) {
-            Ok(change) if !change.is_empty() => self.host.send_configuration_change(&settings, &change),
+            Ok(change) if !change.is_empty() => {
+                self.host.send_configuration_change(&settings, &change);
+                if let Some(tree) = &self.folder {
+                    tree.invalidate_rows();
+                }
+            }
             Ok(_) => {}
             Err(error) => eprintln!("writing {key}: {error}"),
         }
@@ -577,6 +583,7 @@ impl Workbench {
         let tree = self.folder.as_mut().expect("checked above");
         tree.expand(&parent);
         tree.new_item = Some(NewItem { parent, is_dir });
+        tree.invalidate_rows();
         self.start_explorer_edit(None, InputBox::default(), window, cx);
         Outcome::done()
     }
@@ -733,7 +740,10 @@ impl Workbench {
     fn finish_explorer_edit(&mut self, success: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.explorer_edit_parent() else { return };
         let Some(edit) = self.explorer.edit.take() else { return };
-        let new_item = self.folder.as_mut().and_then(|tree| tree.new_item.take());
+        let new_item = self.folder.as_mut().and_then(|tree| {
+            tree.invalidate_rows();
+            tree.new_item.take()
+        });
         self.explorer.input.reset();
         window.focus(&self.explorer.focus.clone(), cx);
         cx.notify();
