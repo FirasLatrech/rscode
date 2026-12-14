@@ -120,3 +120,6 @@ impl From<WindowHandle<Workbench>> for WorkbenchWindow {
         Self { handle: window.into() }
     }
 }
+
+#[cfg(test)]
+mod tests;
