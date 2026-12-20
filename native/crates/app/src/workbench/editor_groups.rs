@@ -138,6 +138,8 @@ pub(super) struct EditorGroups {
     pub(super) tab_scrolls: std::cell::RefCell<HashMap<(u32, bool), super::editor_view::tab_scroll::TabScroll>>,
     /// Each group's tab widths as laid out, for wrapping its tabs.
     pub(super) tab_wraps: std::cell::RefCell<HashMap<u32, super::editor_view::tab_wrap::TabWrap>>,
+    /// Each group's tab descriptions by model id, with the hash of the tabs and settings they were computed from.
+    pub(super) tab_descriptions: std::cell::RefCell<HashMap<u32, (u64, HashMap<u32, String>)>>,
     /// multiEditorTabsControl.ts `lastMouseWheelEventTime`.
     pub(super) last_tab_wheel: Cell<Option<std::time::Instant>>,
     /// The group whose title `...` opened the context menu: its button keeps `.monaco-dropdown.active` while it shows.

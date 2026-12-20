@@ -426,7 +426,7 @@ pub struct Workbench {
     title_bar_press: title_bar_style::TitleBarPress,
     /// `window.titleBarStyle` is `native` when the app started: a change applies after a restart (relauncher.rs), so
     /// the windows keep this one until then.
-    native_title_bar: bool,
+    pub(crate) native_title_bar: bool,
     /// `window.controlsStyle` is `hidden` when the app started, which applies after a restart too.
     window_controls_hidden: bool,
     /// The update service's last state (update.ts `UpdateContribution.state`).

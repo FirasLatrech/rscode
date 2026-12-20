@@ -254,6 +254,10 @@ impl Workbench {
             self.send_readonly_states();
         }
         // webviewElement.ts restyles on `onDidChangeReducedMotion`.
+        // multiEditorTabsControl.ts `updateOptions`: a new `labelFormat` computes the tab labels again.
+        if affects(change, "workbench.editor.labelFormat") {
+            self.editor_groups.tab_descriptions.borrow_mut().clear();
+        }
         if affects(change, "workbench.editor.enablePreview") {
             self.editors.set_previews_disabled(self.setting("workbench.editor.enablePreview") == false);
         }

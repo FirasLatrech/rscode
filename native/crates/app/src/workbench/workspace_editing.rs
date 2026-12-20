@@ -237,6 +237,8 @@ impl Workbench {
     /// extension host's workspace, the file watcher; `WorkspaceChangeExtHostRelauncher` restarts the extension host
     /// when the first folder changed, except while extension tests run.
     pub(super) fn workspace_folders_changed(&mut self, change: &config::model::Change, before: Vec<config::indentation::CreationOptions>, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        // The tabs' medium descriptions are relative to the folders.
+        self.editor_groups.tab_descriptions.borrow_mut().clear();
         let Some(workspace) = self.settings.lock().unwrap().workspace.clone() else { return };
         let Some(tree) = self.folder.as_mut() else { return };
         // relauncher.contribution.ts compares the first folder's URI (`isEqual` of `extUri`: the path's case kept).
