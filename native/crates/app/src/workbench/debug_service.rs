@@ -2253,7 +2253,11 @@ mod tests {
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
         let (sender, host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        // A native message box does not enter the workbench dialog queue.
+        let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
         workbench.update_in(cx, |workbench, window, cx| {
             let config = json!({ "type": "mono", "request": "attach", "name": "Attach" });
             drop(workbench.start_debugging(None, config, json!({}), DebugTasks::PreLaunch, window, cx));
@@ -2273,6 +2277,7 @@ mod tests {
         workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
         cx.run_until_parked();
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers mono");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// debugSession.ts `handleStop`: `openOnDebugBreak` opens the view only for a `breakpoint` stop, and not with `suppressDebugView`.

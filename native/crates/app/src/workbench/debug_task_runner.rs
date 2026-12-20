@@ -296,6 +296,8 @@ mod tests {
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
         workbench.update_in(cx, |workbench, window, cx| {
+            // The test observes the workbench dialog queue, which native message boxes bypass.
+            workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
             workbench.tasks.providers.push((1, "gulp".into()));
             let config = json!({ "type": "mock", "request": "launch", "name": "Mock", "preLaunchTask": "gulp: build" });
@@ -377,6 +379,8 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| {
             let configured = workbench.configured_tasks();
             assert!(find_task(&configured, &json!("marker-task")).is_some(), "folder tasks.json is found in a .code-workspace");
+            // The test observes the workbench dialog queue, which native message boxes bypass.
+            workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
             workbench.tasks.providers.push((1, "gulp".into()));
             drop(workbench.start_debugging(Some(folder.clone()), json!("Launch"), json!({ "startedByUser": true }), DebugTasks::PreLaunch, window, cx));
@@ -389,9 +393,9 @@ mod tests {
             }
         }
         cx.run_until_parked();
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
         end_task(&workbench, cx, 0);
-        assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
