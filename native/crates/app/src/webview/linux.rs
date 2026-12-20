@@ -42,6 +42,7 @@ use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLE
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
 
+mod clipboard;
 mod pump;
 
 thread_local! {
@@ -94,6 +95,9 @@ pub fn pump_gtk(cx: &mut App) {
                     dispatched = true;
                 }
                 cx.update(upload_painted);
+                if clipboard::bridged() {
+                    cx.update(clipboard::sync);
+                }
                 pump.ran(&context, dispatched);
             }
             pump.wait(cx.background_executor()).await;
@@ -526,11 +530,19 @@ impl Offscreen {
         }
     }
 
+    fn paste(self: &Rc<Self>) {
+        if clipboard::bridged() {
+            clipboard::paste(self);
+        } else {
+            self.paste_from_gtk();
+        }
+    }
+
     /// Pastes the clipboard's image into the page when it holds one, else runs WebKit's Paste editing command.
     /// WebKitGTK before 2.54.1 hands a DOM paste event no clipboard image (`paste_events_lack_images`), so the image goes
     /// in by script: a PNG file, with the clipboard's text beside it, in a paste event dispatched at the focused element
     /// of the content frame (`paste_image_script`).
-    fn paste(self: &Rc<Self>) {
+    fn paste_from_gtk(self: &Rc<Self>) {
         if !paste_events_lack_images() {
             self.web.execute_editing_command("Paste");
             return;
@@ -628,7 +640,7 @@ impl Offscreen {
     fn send_key(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
         let Some(keyval) = gdk_keyval(keystroke) else { return false };
         let Some(target) = self.web.window() else { return false };
-        if is_paste_key(keystroke) && paste_events_lack_images() {
+        if is_paste_key(keystroke) && (clipboard::bridged() || paste_events_lack_images()) {
             self.paste();
             return true;
         }
@@ -999,6 +1011,7 @@ impl Native {
 
     /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives; a paste takes the
     /// clipboard's image when it holds one (`Offscreen::paste`).
+    /// On Wayland, mirror GPUI's clipboard into GTK before pasting.
     pub(super) fn edit_command(&self, command: &str) {
         let command = match command {
             "cut" => "Cut",
