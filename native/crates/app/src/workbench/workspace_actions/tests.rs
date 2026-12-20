@@ -55,6 +55,39 @@ fn active_file_in(folder: Option<&Path>, cx: &mut VisualTestContext) -> Option<P
     found.unwrap().read_with(cx, |workbench, _| workbench.editors.active().map(|editor| editor.document().path.clone())).unwrap()
 }
 
+/// editorDropTarget.ts and dnd.ts `handleWorkspaceDrop`: a plain drop over text opens the folder.
+#[gpui::test]
+fn folder_dropped_on_text_opens_the_workspace(cx: &mut TestAppContext) {
+    check_folder_drop("drop-text", "{}", false, cx);
+}
+
+#[gpui::test]
+fn folder_dropped_on_text_respects_open_folders_in_new_window(cx: &mut TestAppContext) {
+    check_folder_drop("drop-new", r#"{ "window.openFoldersInNewWindow": "on" }"#, true, cx);
+}
+
+fn check_folder_drop(name: &str, settings: &str, new_window: bool, cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with(name, settings, cx);
+    let project = dir.join("project");
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(project.join("a.txt"), true, window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let lines = cx.debug_bounds("editor-view-lines").unwrap();
+    let position = lines.origin + gpui::point(gpui::px(4.), gpui::px(8.));
+    let paths = gpui::ExternalPaths(vec![project.clone()].into());
+    cx.simulate_event(gpui::FileDropEvent::Entered { position, paths });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position });
+    cx.run_until_parked();
+    if new_window {
+        assert_eq!(window_folders(cx), [None, Some(project)]);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.group_ids_mru().len()), 1);
+    } else {
+        assert_eq!(window_folders(cx), [Some(project)]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// workspaceCommands.ts `vscode.openFolder` with `forceReuseWindow` (windowsMainService.ts `shouldOpenNewWindow`):
 /// the folder replaces this window even with `window.openFoldersInNewWindow` on.
 #[gpui::test]
@@ -333,4 +366,40 @@ fn an_opened_or_recent_folder_with_a_trailing_separator_is_sanitized(cx: &mut Te
     let recent = json!({ "folderUri": crate::uri::Uri::file(&dir.join("project").join("").to_string_lossy()).to_string(false) });
     assert_eq!(super::recent_openable(&recent).path().as_os_str(), dir.join("project").as_os_str());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// windowActions.ts `OpenRecentAction` (Ctrl+R) picks with `contextKey: inRecentFilesPicker`, so Ctrl+R again runs
+/// `quickOpenNavigateNextInRecentFilesPicker` (Ctrl+Shift+R the previous one): the list moves on and releasing Ctrl
+/// accepts the pick (`quickInputService.navigate` with the command's keys).
+#[gpui::test]
+fn ctrl_r_again_in_open_recent_moves_on_and_releasing_ctrl_accepts(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("recent-navigate", "{}", cx);
+    workbench.update(cx, |workbench, _| {
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        let files = ["one.txt", "two.txt", "three.txt"].map(|name| crate::recently_opened::entry(crate::recently_opened::Kind::File, &dir.join("project").join(name), None));
+        crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), files.to_vec());
+    });
+    let focused = |workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().map(|input| input.focused.map(|row| input.rows[row].item.label.clone()).unwrap_or_default()))
+    };
+    // Ctrl+R on every platform, macOS included.
+    let (open, next, previous) = ("ctrl-r", "ctrl-r", "ctrl-shift-r");
+    cx.simulate_modifiers_change(gpui::Modifiers::control());
+    cx.simulate_keystrokes(open);
+    cx.run_until_parked();
+    let first = focused(&workbench, cx).expect("Open Recent shows");
+    let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
+    assert_eq!(context["inRecentFilesPicker"], json!(true));
+    cx.simulate_keystrokes(next);
+    cx.run_until_parked();
+    let second = focused(&workbench, cx).expect("still showing");
+    assert_ne!(first, second, "Ctrl+R again moves on");
+    cx.simulate_modifiers_change(gpui::Modifiers::control_shift());
+    cx.simulate_keystrokes(previous);
+    cx.run_until_parked();
+    assert_eq!(focused(&workbench, cx), Some(first), "Ctrl+Shift+R moves back");
+    cx.simulate_modifiers_change(gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(focused(&workbench, cx), None, "releasing Ctrl accepts");
+    let _ = std::fs::remove_dir_all(dir);
 }

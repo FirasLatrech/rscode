@@ -1,7 +1,6 @@
 //! Word wrap settings for the active editor (editorOptions.ts `EditorLayoutInfoComputer` wrapping info) and
 //! View: Toggle Word Wrap with its context keys (toggleWordWrap.ts).
 
-use std::collections::HashMap;
 
 use config::configuration::Overrides;
 use serde_json::{Value, json};
@@ -12,7 +11,7 @@ use crate::workbench::editor_options::WORD_WRAP_INDICATOR;
 use gpui::{Div, ParentElement, Styled, div, px};
 
 use crate::editor::word_wrap::{BREAK_AFTER, BREAK_BEFORE, Segment, WrapOptions, WrappingIndent};
-use crate::editor::{OpenEditor, Viewport, column_x};
+use crate::editor::{OpenEditor, Viewport};
 
 impl Workbench {
     pub(super) fn register_word_wrap_commands(&mut self) {
@@ -35,7 +34,7 @@ impl Workbench {
     }
 
     /// `canToggleWordWrap` and `editorWordWrap` of the focused or active code editor.
-    pub(super) fn word_wrap_context(&self, context: &mut HashMap<String, Value>) {
+    pub(super) fn word_wrap_context(&self, context: &mut crate::contextkey::KeyContext) {
         let editor = self.editors.active().filter(|_| self.editors.active_diff().is_none());
         context.insert("canToggleWordWrap".into(), json!(editor.is_some()));
         context.insert("editorWordWrap".into(), json!(editor.is_some_and(OpenEditor::wraps)));
@@ -79,10 +78,7 @@ impl Workbench {
         let Some(editor) = self.editors.active_mut().filter(|editor| editor.wraps()) else { return };
         let segment = editor.segment(view_line);
         let head = editor.selections.last().expect("an editor has a cursor").head;
-        let end_visible = {
-            let document = editor.document();
-            column_x(&document.lines[segment.line], segment.end, document.indentation.tab_size)
-        };
+        let end_visible = editor.column_x_of(segment.line, segment.end);
         if !segment.last && head == crate::editor::Position::new(segment.line, segment.end) && visible >= end_visible - 0.5 {
             editor.set_row_ends(vec![head]);
         }

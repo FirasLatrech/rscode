@@ -161,3 +161,13 @@ fn an_ignored_extension_store_gets_a_warning_on_its_entry() {
     assert_eq!(summary(&markers), vec![(4, 3, 4, 62, "The store 'a' is listed more than once; only the first entry is used.".into(), false)], "an unknown field is no warning");
     assert_eq!(markers[0]["severity"], 4, "MarkerSeverity.Warning");
 }
+
+#[test]
+fn layout_settings_mark_other_keys_and_language_blocks_once() {
+    let text = r#"{"workbench.statusBar.visible":false,"editor.fontSize":17,"[rust]":{"editor.tabSize":2}}"#;
+    let markers = summary(&unsupported_settings_markers(text, Target::Layout, false, true, &registry(), &ConfigurationModel::default(), &ProfileFile::Shared));
+    assert_eq!(markers.iter().map(|marker| marker.4.as_str()).collect::<Vec<_>>(), [
+        "This setting cannot be applied because a layout cannot define it.",
+        "This setting cannot be applied because a layout cannot define language specific values.",
+    ]);
+}

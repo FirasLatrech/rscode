@@ -58,6 +58,18 @@ fn workbench_open_shows_files_and_untitled_files_and_rejects_other_strings(cx: &
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// editorPanes.ts `editorOpenErrorDialog`.
+#[gpui::test]
+fn an_unopenable_link_error_follows_the_display_language_pack(cx: &mut TestAppContext) {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/browser/parts/editor/editorPanes": { "editorOpenErrorDialog": "„{0}“ kann nicht geöffnet werden" },
+    }));
+    let (dir, workbench, cx) = workbench_in("workbench-open-error", cx);
+    let error = open(&workbench, vec![json!("ftp://example.com")], cx).unwrap_err();
+    assert_eq!(error["message"], "„ftp://example.com“ kann nicht geöffnet werden");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn workbench_open_reads_a_line_fragment_as_the_selection(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_in("workbench-open-fragment", cx);
@@ -67,6 +79,23 @@ fn workbench_open_reads_a_line_fragment_as_the_selection(cx: &mut TestAppContext
     assert!(matches!(outcome, crate::commands::Outcome::Ready(Ok(_))));
     let selection = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection());
     assert_eq!(selection.head, Position { line: 2, column: 0 });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// markdown-language-features openDocumentLink.ts (#352736): a middle-clicked link runs `_workbench.open` with
+/// `MODAL_GROUP` (-4) and the fragment's selection, which opens the file in the modal editor.
+#[gpui::test]
+fn workbench_open_with_the_modal_group_opens_the_modal_editor(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("workbench-open-modal", cx);
+    let selection = json!({ "startLineNumber": 3, "startColumn": 1, "endLineNumber": 3, "endColumn": 1 });
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_workbench.open", vec![file_uri(&dir.join("far.js")), json!([-4, { "selection": selection }])], window, cx));
+    assert!(matches!(outcome, crate::commands::Outcome::Ready(Ok(_))));
+    cx.run_until_parked();
+    let (modal, path, head) = workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        (workbench.modal_group_open(), editor.document().path.clone(), editor.selection().head)
+    });
+    assert_eq!((modal, path, head), (true, dir.join("far.js"), Position { line: 2, column: 0 }));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -236,6 +265,42 @@ fn a_contents_trimmed_text_is_drawn_after_an_edit(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// inlineDecorations.ts `_getOrCreateViewModelDecoration` widens an `isWholeLine` decoration from the model's current
+/// text, so Error Lens's message (#890) stays at the end of its line through edits, undo and another editor's edits.
+#[gpui::test]
+fn a_whole_line_decorations_content_stays_at_the_lines_end_after_edits(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decoration-whole-line-edit", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx));
+    let options = json!({ "isWholeLine": true, "before": { "contentText": "b" }, "after": { "contentText": "a" } });
+    request("$registerTextEditorDecorationType", vec![json!("test"), json!("T"), options], cx).unwrap();
+    // An empty range inside "three".
+    request("$trySetDecorationsFast", vec![json!(id), json!("T"), json!([3, 3, 3, 3])], cx).unwrap();
+    workbench.update(cx, |workbench, _| {
+        let content = |editor: &crate::editor::OpenEditor| editor.injected_text.iter().map(|injection| injection.position).collect::<Vec<_>>();
+        let editor = workbench.editors.active_mut().unwrap();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // On another line.
+        editor.move_to(Position::new(0, 0), false);
+        editor.type_text("x");
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // On its own line, which gets longer, and back.
+        editor.move_to(Position::new(2, 5), false);
+        editor.type_text("s!");
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 7)]);
+        editor.undo().unwrap();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 5)]);
+        // Another editor of the model makes the line longer.
+        let mut other = crate::editor::OpenEditor::of_model(editor.model.clone(), false, editor.model_id + 1);
+        other.move_to(Position::new(2, 5), false);
+        other.type_text("ws");
+        editor.sync_with_model();
+        assert_eq!(content(editor), [Position::new(2, 0), Position::new(2, 7)]);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// abstractCodeEditorService.ts `getCSSTextForModelDecorationContentClassName`: `width` makes the content an
 /// inline block, its border box with `box-sizing: border-box` once a border is set, and the margin takes room
 /// outside it.
@@ -266,6 +331,85 @@ fn a_decorations_content_box_takes_its_width_and_margin(cx: &mut TestAppContext)
         let mixed = workbench.css_value_color("color-mix(in srgb, #ff0000 35%, transparent)").unwrap();
         assert!((mixed.r - 1.).abs() < 1e-4 && (mixed.a - 0.35).abs() < 1e-4, "{mixed:?}");
     });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// inlineDecorations.ts `_getOrCreateViewModelDecoration`: `isWholeLine: true` expands the view range to column 0
+/// through the line's end, so `after` content on a zero-width `Range(line, 1, line, 1)` sits at the end of the line
+/// and stays there after edits, and `before` sits at column 0.
+#[gpui::test]
+fn whole_line_decoration_content_sits_at_line_edges_and_tracks_edits(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decoration-whole-line-content", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx));
+    request("$registerTextEditorDecorationType", vec![json!("test"), json!("Blame"), json!({ "isWholeLine": true, "rangeBehavior": 1 })], cx).unwrap();
+    let decorations = json!([
+        { "range": { "startLineNumber": 2, "startColumn": 1, "endLineNumber": 2, "endColumn": 1 }, "renderOptions": { "after": { "contentText": " blame" } } },
+        { "range": { "startLineNumber": 3, "startColumn": 3, "endLineNumber": 3, "endColumn": 3 }, "renderOptions": { "before": { "contentText": "tag " } } },
+    ]);
+    request("$trySetDecorations", vec![json!(id), json!("Blame"), decorations], cx).unwrap();
+    let injections = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            workbench
+                .editors
+                .active()
+                .unwrap()
+                .injected_text
+                .iter()
+                .filter(|injection| injection.owner == InjectionOwner::DecorationContent)
+                .map(|injection| (injection.position, injection.content.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    // Line 1 is "two" (len 3): `after` sits at (1, 3); line 2 is "three": `before` sits at (2, 0).
+    assert_eq!(injections(cx), [(Position::new(1, 3), " blame".to_string()), (Position::new(2, 0), "tag ".to_string())]);
+
+    // Typing at the end of line 1 extends it to "two extra" (len 9): `after` stays at the new end of line.
+    workbench.update(cx, |workbench, _| {
+        let editor = workbench.editors.active_mut().unwrap();
+        editor.move_to(Position::new(1, 3), false);
+        editor.type_text(" extra");
+    });
+    assert_eq!(injections(cx), [(Position::new(1, 9), " blame".to_string()), (Position::new(2, 0), "tag ".to_string())]);
+
+    // Inserting a line above shifts both decorations down one line while keeping them at the line edges.
+    workbench.update(cx, |workbench, _| {
+        let editor = workbench.editors.active_mut().unwrap();
+        editor.move_to(Position::new(0, 0), false);
+        editor.type_text("\n");
+    });
+    assert_eq!(injections(cx), [(Position::new(2, 9), " blame".to_string()), (Position::new(3, 0), "tag ".to_string())]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// textModel.ts `_validateRangeRelaxedNoAllocations`: `Number.MAX_VALUE` (`f64::MAX`) columns are preserved and
+/// clamped to the end of the line instead of being dropped.
+#[gpui::test]
+fn max_value_float_range_coordinates_clamp_to_line_end(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decoration-max-value", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx));
+    request("$registerTextEditorDecorationType", vec![json!("test"), json!("Blame"), json!({})], cx).unwrap();
+    let decoration = json!({
+        "range": { "startLineNumber": 2, "startColumn": f64::MAX, "endLineNumber": 2, "endColumn": f64::MAX },
+        "renderOptions": { "after": { "contentText": " blame" } },
+    });
+    request("$trySetDecorations", vec![json!(id), json!("Blame"), json!([decoration])], cx).unwrap();
+    let (ranges, injections) = workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let ranges = editor.text_decorations.iter().map(|decoration| (decoration.start, decoration.end)).collect::<Vec<_>>();
+        let injections = editor
+            .injected_text
+            .iter()
+            .filter(|injection| injection.owner == InjectionOwner::DecorationContent)
+            .map(|injection| (injection.position, injection.content.clone()))
+            .collect::<Vec<_>>();
+        (ranges, injections)
+    });
+    assert_eq!(ranges, [(Position::new(1, 3), Position::new(1, 3))]);
+    assert_eq!(injections, [(Position::new(1, 3), " blame".to_string())]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -503,5 +647,18 @@ fn open_document_in_another_casing_finds_the_model_in_another_group(cx: &mut Tes
     crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
     let opened = workbench.update(cx, |workbench, cx| workbench.try_open_document(&file_uri(&dir.join("FAR.js")), &json!({}), &Value::Null, true, cx));
     assert_eq!(opened.unwrap()["path"], file_uri(&dir.join("far.js"))["path"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn open_document_rejects_an_existing_model_over_the_sync_limit(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("large-model-sync", cx);
+    let uri = file_uri(&dir.join("far.js"));
+    open(&workbench, vec![uri.clone()], cx).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.editors.active_mut().unwrap().document_mut().too_large_for_syncing = true;
+        let error = workbench.try_open_document(&uri, &json!({}), &Value::Null, false, cx).unwrap_err();
+        assert!(error.to_string().contains("Files above 50MB"));
+    });
     std::fs::remove_dir_all(dir).unwrap();
 }

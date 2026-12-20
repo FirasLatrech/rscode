@@ -21,6 +21,7 @@ use crate::editor::{OpenEditor, Position};
 use crate::main_thread_quick_open::Owner;
 use crate::main_thread_status_bar::StatusEntry;
 use crate::markers::{ERROR, ReadOptions, WARNING};
+use crate::nls::{localize_args, localize_key};
 use crate::notifications::Severity;
 use crate::quick_input::{Button, Event, Item, Kind, QuickInput};
 use crate::workbench::editor_options::{ACCESSIBILITY_PAGE_SIZE, ACCESSIBILITY_SUPPORT, ARIA_LABEL};
@@ -94,8 +95,28 @@ impl Workbench {
             let optimized = workbench.is_screen_reader_optimized();
             workbench.update_user_setting("editor.accessibilitySupport", json!(if optimized { "off" } else { "on" }));
             // AccessibilityHelpNLS.screenReaderModeDisabled and screenReaderModeEnabled.
-            workbench.aria_alert(if optimized { "Screen Reader Optimized Mode disabled" } else { "Screen Reader Optimized Mode enabled" });
+            let message = if optimized {
+                localize_key(Some("vs/editor/common/standaloneStrings#screenReaderModeDisabled"), "Screen Reader Optimized Mode disabled.")
+            } else {
+                localize_key(Some("vs/editor/common/standaloneStrings#screenReaderModeEnabled"), "Screen Reader Optimized Mode enabled.")
+            };
+            workbench.aria_alert(&message);
             workbench.screen_reader_mode_changed(cx);
+            Outcome::done()
+        });
+        // accessibility.ts `AnnounceCursorPosition`: use the focused code editor, not just an open tab.
+        self.commands.register("editor.action.announceCursorPosition", |workbench, _, window, cx| {
+            let focused = workbench.editor_focus.contains_focused(window, cx) || workbench.action_widget_in_editor_focused(window);
+            let Some(editor) = workbench.editors.active().filter(|_| focused) else { return Outcome::done() };
+            let message = {
+                let Position { line, column } = editor.selection().head;
+                let document = editor.document();
+                let Some(text) = document.lines.get(line).filter(|_| document.open_error.is_none()) else { return Outcome::done() };
+                let visible = crate::editor::cursor::visible_column_from_column(text, column, document.indentation.tab_size) + 1;
+                localize_args("vs/workbench/contrib/codeEditor/browser/accessibility/accessibility#screenReader.lineColPosition", "Line {0}, Column {1}", &[&(line + 1).to_string(), &visible.to_string()])
+            };
+            workbench.aria_alert(&message);
+            cx.notify();
             Outcome::done()
         });
         self.commands.register("showEditorScreenReaderNotification", |workbench, _, _, cx| {
@@ -146,7 +167,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn accessibility_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn accessibility_context(&self, context: &mut crate::contextkey::KeyContext) {
         context.insert("accessibilityModeEnabled".into(), json!(self.is_screen_reader_optimized()));
         self.accessible_view_context(context);
     }
@@ -160,8 +181,9 @@ impl Workbench {
             self.screen_reader_mode_changed(cx);
         }
         let optimized = self.is_screen_reader_optimized();
-        if let Some(tree) = self.folder.as_mut() {
+        if let Some(tree) = self.folder.as_mut().filter(|tree| tree.screen_reader_optimized != optimized) {
             tree.screen_reader_optimized = optimized;
+            tree.invalidate_rows();
         }
         self.line_signals(cx);
     }
@@ -179,8 +201,8 @@ impl Workbench {
                 entry_id: SCREEN_READER_STATUS_ID.into(),
                 extension_id: None,
                 id: SCREEN_READER_STATUS_ID.into(),
-                name: "Screen Reader Mode".into(),
-                text: "Screen Reader Optimized".into(),
+                name: localize_key(Some("vs/workbench/contrib/accessibility/browser/accessibilityStatus#status.editor.screenReaderMode"), "Screen Reader Mode").into_owned(),
+                text: localize_key(Some("vs/workbench/contrib/accessibility/browser/accessibilityStatus#screenReaderDetected"), "Screen Reader Optimized").into_owned(),
                 tooltip: None,
                 command: Some(json!("showEditorScreenReaderNotification")),
                 color: None,
@@ -196,8 +218,15 @@ impl Workbench {
     }
 
     fn show_screen_reader_notification(&mut self, cx: &mut Context<Self>) {
-        let message = "Screen reader usage detected. Do you want to enable editor.accessibilitySupport to optimize the editor for screen reader usage?";
-        let reply = self.prompt_notification(Severity::Info, message, &["Yes", "No", "Learn More"]);
+        let message = localize_args(
+            "vs/workbench/contrib/accessibility/browser/accessibilityStatus#screenReaderDetectedExplanation.question",
+            "Screen reader usage detected. Do you want to enable {0} to optimize the editor for screen reader usage?",
+            &[ACCESSIBILITY_SUPPORT.key],
+        );
+        let yes = localize_key(Some("vs/workbench/contrib/accessibility/browser/accessibilityStatus#screenReaderDetectedExplanation.answerYes"), "Yes");
+        let no = localize_key(Some("vs/workbench/contrib/accessibility/browser/accessibilityStatus#screenReaderDetectedExplanation.answerNo"), "No");
+        let more = localize_key(Some("vs/workbench/contrib/accessibility/browser/accessibilityStatus#screenReaderDetectedExplanation.answerLearnMore"), "Learn More");
+        let reply = self.prompt_notification(Severity::Info, message, &[&yes, &no, &more]);
         cx.spawn(async move |workbench, cx| {
             let Ok(Ok(choice)) = reply.await else { return };
             let _ = workbench.update(cx, |workbench, cx| match choice.as_u64() {
@@ -254,7 +283,7 @@ impl Workbench {
         let attached = self.is_screen_reader_optimized();
         if modality != Some(Modality::Sound) && is_enabled(&setting, Modality::Announcement, attached, user_gesture) {
             if let Some(message) = signal.announcement {
-                self.aria_alert(message);
+                self.aria_alert(&message());
             }
         }
         if modality != Some(Modality::Announcement) && is_enabled(&setting, Modality::Sound, attached, user_gesture) {
@@ -427,9 +456,10 @@ impl Workbench {
             .iter()
             .filter(|signal| modality == Modality::Sound || signal.has_legacy_announcement)
             .map(|signal| {
+                let name = (signal.name)();
                 let label = match USER_GESTURE_SIGNALS.contains(&signal.settings_key) {
-                    true => format!("{} ({})", signal.name, self.setting(&format!("{}.{field}", signal.settings_key)).as_str().unwrap_or_default()),
-                    false => signal.name.to_owned(),
+                    true => format!("{} ({})", name, self.setting(&format!("{}.{field}", signal.settings_key)).as_str().unwrap_or_default()),
+                    false => name.into_owned(),
                 };
                 (label, signal.settings_key)
             })
@@ -439,16 +469,20 @@ impl Workbench {
         input.can_select_many = true;
         let optimized = self.is_screen_reader_optimized();
         input.placeholder = Some(match (modality, optimized) {
-            (Modality::Sound, _) => "Select a sound to play and configure".into(),
-            (Modality::Announcement, true) => "Select an announcement to configure".into(),
-            (Modality::Announcement, false) => "Screen reader is not active, announcements are disabled by default.".into(),
+            (Modality::Sound, _) => localize_key(Some("vs/workbench/contrib/accessibilitySignals/browser/commands#sounds.help.placeholder"), "Select a sound to play and configure").into_owned(),
+            (Modality::Announcement, true) => localize_key(Some("vs/workbench/contrib/accessibilitySignals/browser/commands#announcement.help.placeholder"), "Select an announcement to configure").into_owned(),
+            (Modality::Announcement, false) => localize_key(Some("vs/workbench/contrib/accessibilitySignals/browser/commands#announcement.help.placeholder.disabled"), "Screen reader is not active, announcements are disabled by default.").into_owned(),
         });
+        let tooltip = match modality {
+            Modality::Sound => localize_key(Some("vs/workbench/contrib/accessibilitySignals/browser/commands#sounds.help.settings"), "Configure Sound"),
+            Modality::Announcement => localize_key(Some("vs/workbench/contrib/accessibilitySignals/browser/commands#announcement.help.settings"), "Configure Announcement"),
+        };
         let items = picks
             .iter()
             .enumerate()
             .map(|(handle, (label, key))| {
                 let buttons = match USER_GESTURE_SIGNALS.contains(key) {
-                    true => vec![Button { handle: 0, codicon: Some("settings-gear".into()), tooltip: Some(if modality == Modality::Sound { "Configure Sound" } else { "Configure Announcement" }.into()), always_visible: true, ..Button::default() }],
+                    true => vec![Button { handle: 0, codicon: Some("settings-gear".into()), tooltip: Some(tooltip.to_string()), always_visible: true, ..Button::default() }],
                     false => Vec::new(),
                 };
                 crate::quick_input::Entry::Item(Item { handle: handle as i64, label: label.clone(), buttons, ..Item::default() })
@@ -509,7 +543,10 @@ impl Workbench {
             Event::TriggerItemButton(handle, ..) => {
                 let key = keys[handle as usize];
                 let outcome = self.execute_command("workbench.action.openSettingsJson", vec![json!({ "revealSetting": { "key": key, "edit": true } })], window, cx);
-                super::quick_access::show_failure("Preferences: Open User Settings (JSON)".into(), outcome, window, cx);
+                let category = localize_key(Some("vs/platform/action/common/actionCommonCategories#preferences"), "Preferences");
+                let title = localize_key(Some("vs/workbench/contrib/preferences/browser/preferences.contribution#openUserSettingsJson"), "Open User Settings (JSON)");
+                let label = localize_args("vs/workbench/contrib/quickaccess/browser/commandsQuickAccess#commandWithCategory", "{0}: {1}", &[&category, &title]);
+                super::quick_access::show_failure(label, outcome, window, cx);
             }
             Event::Hide => {
                 self.quick_inputs.remove(id);
@@ -522,14 +559,18 @@ impl Workbench {
     /// selection as text runs with the selection on them (`SimplePagedScreenReaderStrategy`), computed only while a
     /// screen reader reads the tree.
     pub(super) fn editor_accessibility<E: StatefulInteractiveElement>(&self, element: E, editor: &OpenEditor, window: &Window) -> E {
-        let label = match self.editor_option(editor, &ACCESSIBILITY_SUPPORT) {
-            "off" => "The editor is not accessible at this time. To enable screen reader optimized mode, use ⇧⌥F1".to_owned(),
-            _ => self.editor_option(editor, &ARIA_LABEL),
-        };
-        let element = element.role(Role::MultilineTextInput).aria_label(label);
+        let element = element.role(Role::MultilineTextInput);
         if !window.is_a11y_active() {
             return element;
         }
+        let label = match self.editor_option(editor, &ACCESSIBILITY_SUPPORT) {
+            "off" => {
+                let context = self.key_context(window);
+                screen_reader_off_label(|command| self.keybindings.resolver.lookup_primary_keybinding(command, &context).map(|item| crate::keybindings::aria_label(&item.keybinding)))
+            }
+            _ => self.editor_option(editor, &ARIA_LABEL),
+        };
+        let element = element.aria_label(label);
         let page_size = self.editor_option(editor, &ACCESSIBILITY_PAGE_SIZE);
         let page = screen_reader_page(&editor.document().lines, editor.selections[0].anchor, editor.selections[0].head, page_size);
         element.a11y_synthetic_children(move |builder| page.build(builder))
@@ -570,18 +611,21 @@ pub(crate) fn watch_assistive_apps(cx: &mut gpui::App) {
     use std::sync::atomic::Ordering;
     let (sender, mut changes) = futures::channel::mpsc::unbounded();
     std::thread::spawn(move || {
-        let status = zbus::blocking::Connection::session().and_then(|session| zbus::blocking::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status"));
-        let Ok(status) = status else { return };
-        if status.get_property::<bool>("ScreenReaderEnabled").ok() == Some(true) {
-            SCREEN_READER_ENABLED.store(true, Ordering::Relaxed);
-            drop(sender.unbounded_send(()));
-        }
-        for change in status.receive_property_changed::<bool>("ScreenReaderEnabled") {
-            let Ok(enabled) = change.get() else { continue };
-            if SCREEN_READER_ENABLED.swap(enabled, Ordering::Relaxed) != enabled && sender.unbounded_send(()).is_err() {
-                return;
+        zbus::block_on(async {
+            let Ok(session) = zbus::Connection::session().await else { return };
+            let Ok(status) = zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status").await else { return };
+            if status.get_property::<bool>("ScreenReaderEnabled").await.ok() == Some(true) {
+                SCREEN_READER_ENABLED.store(true, Ordering::Relaxed);
+                drop(sender.unbounded_send(()));
             }
-        }
+            let mut changes = status.receive_property_changed::<bool>("ScreenReaderEnabled").await;
+            while let Some(change) = changes.next().await {
+                let Ok(enabled) = change.get().await else { continue };
+                if SCREEN_READER_ENABLED.swap(enabled, Ordering::Relaxed) != enabled && sender.unbounded_send(()).is_err() {
+                    return;
+                }
+            }
+        });
     });
     cx.spawn(async move |cx| {
         while changes.next().await.is_some() {
@@ -739,10 +783,53 @@ impl ScreenReaderPage {
     }
 }
 
+/// screenReaderUtils.ts `ariaLabelForScreenReaderContent`: fall back to a command the user can still invoke.
+fn screen_reader_off_label(shortcut: impl Fn(&str) -> Option<String>) -> String {
+    let message = localize_key(Some("vs/editor/browser/controller/editContext/screenReaderUtils#accessibilityModeOff"), "The editor is not accessible at this time.");
+    if let Some(label) = shortcut("editor.action.toggleScreenReaderAccessibilityMode") {
+        return localize_args(
+            "vs/editor/browser/controller/editContext/screenReaderUtils#accessibilityOffAriaLabel",
+            "{0} To enable screen reader optimized mode, use {1}",
+            &[&message, &label],
+        );
+    }
+    if let Some(label) = shortcut("workbench.action.showCommands") {
+        return localize_args(
+            "vs/editor/browser/controller/editContext/screenReaderUtils#accessibilityOffAriaLabelNoKb",
+            "{0} To enable screen reader optimized mode, open the quick pick with {1} and run the command Toggle Screen Reader Accessibility Mode, which is currently not triggerable via keyboard.",
+            &[&message, &label],
+        );
+    }
+    if let Some(label) = shortcut("workbench.action.openGlobalKeybindings") {
+        return localize_args(
+            "vs/editor/browser/controller/editContext/screenReaderUtils#accessibilityOffAriaLabelNoKbs",
+            "{0} Please assign a keybinding for the command Toggle Screen Reader Accessibility Mode by accessing the keybindings editor with {1} and run it.",
+            &[&message, &label],
+        );
+    }
+    message.into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::editor::Position;
+
+    #[test]
+    fn screen_reader_off_uses_available_shortcuts_in_priority_order() {
+        let _pack = crate::nls::test_pack::set(serde_json::json!({
+            "vs/editor/browser/controller/editContext/screenReaderUtils": {
+                "accessibilityModeOff": "Wyłączono.",
+                "accessibilityOffAriaLabel": "{0} Przełącz: {1}",
+                "accessibilityOffAriaLabelNoKb": "{0} Paleta: {1}",
+                "accessibilityOffAriaLabelNoKbs": "{0} Skróty: {1}"
+            }
+        }));
+        assert_eq!(screen_reader_off_label(|_| Some("F2".into())), "Wyłączono. Przełącz: F2");
+        assert_eq!(screen_reader_off_label(|id| id.starts_with("workbench.").then(|| "F3".into())), "Wyłączono. Paleta: F3");
+        assert_eq!(screen_reader_off_label(|id| id.ends_with("Keybindings").then(|| "F4".into())), "Wyłączono. Skróty: F4");
+        assert_eq!(screen_reader_off_label(|_| None), "Wyłączono.");
+    }
 
     fn lines(count: usize) -> Vec<String> {
         (0..count).map(|line| format!("line {line}")).collect()
@@ -800,16 +887,24 @@ mod tests {
         set_markers(vec![marker(ERROR, 5, 6)], cx);
         let alert = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.accessibility.alert.clone());
 
+        // The announcement and picker name share English text but have distinct keys.
+        let pack = crate::nls::test_pack::set(json!({
+            "vs/platform/accessibilitySignal/browser/accessibilitySignalService": {
+                "accessibilitySignals.lineHasError.name": "Fehler in Zeile",
+                "accessibility.signals.lineHasError": "Zeile mit Fehler"
+            }
+        }));
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         let (message, count) = alert(cx).unwrap();
-        assert_eq!(message, "Error on Line");
+        assert_eq!(message, "Zeile mit Fehler");
         cx.simulate_keystrokes("end");
         cx.run_until_parked();
         assert_eq!(alert(cx).unwrap(), ("Error".to_owned(), count + 1));
         cx.simulate_keystrokes("home");
         cx.run_until_parked();
         assert_eq!(alert(cx).unwrap(), ("Error".to_owned(), count + 1), "the line's error already played");
+        drop(pack);
         // A warning appearing at the cursor plays its position signal, which also stands for the line's.
         set_markers(vec![marker(ERROR, 5, 6), marker(WARNING, 1, 2)], cx);
         assert_eq!(alert(cx).unwrap(), ("Warning".to_owned(), count + 2));
@@ -852,12 +947,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("user"), None);
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), std::sync::Arc::new(std::sync::Mutex::new(settings)), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let _pack = crate::nls::test_pack::set(json!({
+            "vs/platform/accessibilitySignal/browser/accessibilitySignalService": {
+                "accessibilitySignals.lineHasError.name": "A błąd w wierszu",
+                "accessibility.signals.lineHasError": "Błąd"
+            },
+            "vs/workbench/contrib/accessibilitySignals/browser/commands": {"sounds.help.placeholder": "Wybierz dźwięk"}
+        }));
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("signals.sounds.help", vec![], window, cx)));
         cx.run_until_parked();
         let (key, enabled) = workbench.read_with(cx, |workbench, _| {
             let input = workbench.quick_inputs.current().expect("the help shows");
             let Some(Owner::AccessibilitySignals(help)) = workbench.quick_inputs.owner(input.id) else { panic!("the sound help owns the pick") };
+            assert_eq!(input.placeholder.as_deref(), Some("Wybierz dźwięk"));
             let key = help.keys[0];
+            assert_eq!(key, "accessibility.signals.lineHasError");
+            assert!(matches!(&input.items()[0], crate::quick_input::Entry::Item(item) if item.label == "A błąd w wierszu"));
             (key, workbench.signal_enabled(key, Modality::Sound))
         });
         for command in ["workbench.action.quickOpenSelectNext", "workbench.action.quickPickManyToggle", "workbench.action.acceptSelectedQuickOpenItem"] {
@@ -865,6 +970,31 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.signal_enabled(key, Modality::Sound)), !enabled, "{key}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn announce_cursor_position_reads_the_focused_visual_column(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, "announce-cursor", "first\n\t界");
+        workbench.update(cx, |workbench, _| {
+            workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+            workbench.settings.lock().unwrap().update_value_derived("editor.accessibilitySupport", Some(&json!("on"))).unwrap();
+            workbench.editors.active_mut().unwrap().move_to(Position::new(1, 1), false);
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-shift-alt-g"));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).expect("an accessibility tree");
+        assert!(tree.contains(r#""value": "Line 2, Column 5""#), "the shortcut must announce the tab-expanded column");
+        workbench.update_in(cx, |workbench, window, cx| {
+            let command = "editor.action.announceCursorPosition";
+            workbench.editors.active_mut().unwrap().move_to(Position::new(1, 2), false);
+            workbench.execute_command(command, vec![], window, cx);
+            let alert = workbench.accessibility.alert.clone().unwrap();
+            assert_eq!(alert.0, "Line 2, Column 7");
+            window.focus(&workbench.editor_tab_focus, cx);
+            workbench.execute_command(command, vec![], window, cx);
+            assert_eq!(workbench.accessibility.alert.as_ref(), Some(&alert));
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -893,12 +1023,5 @@ mod tests {
         assert_eq!(run("removeSecondaryCursors", cx).as_deref(), Some("Cursor added: line 2 column 1"), "other commands announce nothing");
         assert_eq!(run("editor.action.selectHighlights", cx).as_deref(), Some("Cursors added: line 1 column 4, line 2 column 4, line 3 column 4"));
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn disabled_values_follow_get_disabled_setting_value() {
-        assert_eq!(disabled_value(true, false), "never");
-        assert_eq!(disabled_value(false, true), "off");
-        assert_eq!(disabled_value(false, false), "auto");
     }
 }

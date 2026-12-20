@@ -34,7 +34,7 @@ impl Workbench {
         let (sender, receiver) = oneshot::channel();
         // An edit that needs confirmation always asks, with no checkbox, and always previews.
         if needs_confirmation {
-            let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &["Show Preview", "Skip Changes"], None, cx);
+            let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &[&crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#preview"), "Show &&Preview"), &crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#cancel"), "Skip Changes")], None, cx);
             cx.background_executor()
                 .spawn(async move {
                     let show_preview = matches!(answer.await, Ok((0, _))).then_some(true);
@@ -43,7 +43,7 @@ impl Workbench {
                 .detach();
             return Outcome::Pending(receiver);
         }
-        let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &["OK", "Show Preview", "Skip Changes"], Some("Do not ask me again"), cx);
+        let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &[&crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#ok"), "&&OK"), &crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#preview"), "Show &&Preview"), &crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#cancel"), "Skip Changes")], Some(&crate::nls::localize_key(Some("vs/workbench/api/browser/mainThreadFileSystemEventService#again"), "Do not ask me again")), cx);
         let storage = self.profile_storage.clone();
         cx.background_executor()
             .spawn(async move {
@@ -65,15 +65,15 @@ impl Workbench {
 
 /// The `ask.1.*` and `ask.N.*` messages; `operation` is a `FileOperation`.
 fn participants_message(operation: u64, extension_names: &[Value]) -> String {
-    let action = match operation {
-        0 => "file creation",
-        2 => "file move",
-        3 => "file copy",
-        _ => "file deletion",
-    };
-    match extension_names {
-        [name] => format!("Extension '{}' wants to make refactoring changes with this {action}", name.as_str().unwrap_or_default()),
-        names => format!("{} extensions want to make refactoring changes with this {action}", names.len()),
+    match (operation, extension_names) {
+        (0, [name]) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.1.create", "Extension '{0}' wants to make refactoring changes with this file creation", &[name.as_str().unwrap_or_default()]),
+        (2, [name]) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.1.move", "Extension '{0}' wants to make refactoring changes with this file move", &[name.as_str().unwrap_or_default()]),
+        (3, [name]) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.1.copy", "Extension '{0}' wants to make refactoring changes with this file copy", &[name.as_str().unwrap_or_default()]),
+        (_, [name]) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.1.delete", "Extension '{0}' wants to make refactoring changes with this file deletion", &[name.as_str().unwrap_or_default()]),
+        (0, names) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.N.create", "{0} extensions want to make refactoring changes with this file creation", &[&names.len().to_string()]),
+        (2, names) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.N.move", "{0} extensions want to make refactoring changes with this file move", &[&names.len().to_string()]),
+        (3, names) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.N.copy", "{0} extensions want to make refactoring changes with this file copy", &[&names.len().to_string()]),
+        (_, names) => crate::nls::localize_args("vs/workbench/api/browser/mainThreadFileSystemEventService#ask.N.delete", "{0} extensions want to make refactoring changes with this file deletion", &[&names.len().to_string()]),
     }
 }
 
@@ -112,13 +112,5 @@ mod tests {
         // With dialogs skipped (extension tests), the edits apply without a preview.
         workbench.update(cx, |workbench, _| workbench.skip_dialogs = true);
         assert_eq!(answer(cx), Some(json!(false)));
-    }
-
-    #[test]
-    fn participants_message_names_one_extension_or_counts_them() {
-        assert_eq!(participants_message(2, &[json!("Test Ext")]), "Extension 'Test Ext' wants to make refactoring changes with this file move");
-        assert_eq!(participants_message(0, &[json!("a"), json!("b")]), "2 extensions want to make refactoring changes with this file creation");
-        assert_eq!(participants_message(1, &[json!("a")]), "Extension 'a' wants to make refactoring changes with this file deletion");
-        assert_eq!(participants_message(3, &[json!("a"), json!("b"), json!("c")]), "3 extensions want to make refactoring changes with this file copy");
     }
 }

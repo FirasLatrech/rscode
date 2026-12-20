@@ -109,6 +109,23 @@ fn paste_as_picks_an_edit_and_paste_as_text_skips_the_providers(cx: &mut TestApp
     assert_eq!(text(&workbench, cx), "[bar]()bar");
 }
 
+/// dataTransfer.ts `URI.file`: a dropped native path keeps `?` and `#` in the file path, not as a URI query or fragment.
+#[gpui::test]
+fn dropped_native_path_is_a_file_not_a_uri(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "drop-native-path", "");
+    let metadata = json!({ "supportsResolve": false, "dropMimeTypes": ["text/uri-list"] });
+    workbench.update(cx, |workbench, _| workbench.language_features.register("$registerDocumentOnDropEditProvider", vec![json!(6), json!("*"), metadata]));
+    let path = std::path::PathBuf::from("/elsewhere/scheme:name/file?.txt#1");
+    workbench.update_in(cx, |workbench, window, cx| workbench.drop_into_editor(Position::new(0, 0), vec![path.clone()], window, cx));
+    let call = receiver.try_iter().find(|message| message.method == "$provideDocumentOnDropEdits").expect("the drop asks the providers");
+    let uri = &call.args[4]["items"][0][1]["fileData"]["uri"];
+    assert_eq!(uri["scheme"], json!("file"));
+    assert_eq!(uri["path"], json!(path.to_string_lossy()));
+    assert_eq!(uri["query"], json!(""));
+    assert_eq!(uri["fragment"], json!(""));
+    assert_eq!(call.args[4]["items"][1][1]["asString"], json!(crate::editor_history::file_uri_string(&path)));
+}
+
 /// Files dropped with Shift: the extension's drop edit applies at the drop position, the path edits stay in the
 /// post-drop widget.
 #[gpui::test]

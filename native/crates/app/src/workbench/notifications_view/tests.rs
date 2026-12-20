@@ -141,7 +141,7 @@ fn window_progress_is_a_silent_notification_shown_in_the_status_bar(cx: &mut Tes
     cx.run_until_parked();
     let entry = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, cx| workbench.window_progress_entry(cx.background_executor().now()));
     let shown = entry(cx).unwrap();
-    assert_eq!((shown.text.as_str(), shown.tooltip.as_deref(), shown.show_progress), ("Indexing: src", Some("[Port] Indexing: src"), true));
+    assert_eq!((shown.text.as_str(), shown.tooltip.as_ref().and_then(serde_json::Value::as_str), shown.show_progress), ("Indexing: src", Some("[Port] Indexing: src"), true));
     progress(&workbench, "end", vec![json!(2)], cx);
     assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.is_empty()));
     // withWindowProgress keeps the entry 150ms after it showed.
@@ -182,4 +182,26 @@ fn window_progress_moves_into_the_open_center_and_back(cx: &mut TestAppContext) 
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("notifications.hideList", Vec::new(), window, cx)));
     cx.run_until_parked();
     assert!(entry(cx).is_some());
+}
+
+#[gpui::test]
+fn localized_notification_preserves_extension_text_and_action_handles(cx: &mut TestAppContext) {
+    let (workbench, cx) = workbench(cx);
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/api/browser/mainThreadMessageService": { "manageExtension": "Zarządzaj rozszerzeniem" },
+        "vs/workbench/browser/parts/notifications/notificationsStatus": { "oneNotification": "Jedno nowe powiadomienie" }
+    }));
+    let source = json!({ "source": { "identifier": { "value": "pub.example" }, "label": "Example" } });
+    let mut reply = show_message(&workbench, vec![json!(1), json!("Hello {1}"), source, json!([{ "title": "Open", "handle": 42 }])], cx);
+    let key = workbench.read_with(cx, |workbench, _| {
+        let item = &workbench.notifications.model.items[0];
+        assert_eq!(item.message.raw, "Hello {1}");
+        assert_eq!(item.primary[0].label, "Open");
+        assert_eq!(item.secondary[0].label, "Zarządzaj rozszerzeniem");
+        assert_eq!(workbench.notifications_tooltip(0), "Jedno nowe powiadomienie");
+        item.key
+    });
+    workbench.update_in(cx, |workbench, window, cx| workbench.run_notification_action(key, 0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(json!(42))));
 }

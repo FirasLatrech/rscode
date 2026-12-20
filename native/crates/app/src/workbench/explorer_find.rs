@@ -316,8 +316,8 @@ impl Workbench {
         }
         let find = &mut self.explorer.find;
         find.message = match (result.matches.is_empty(), hit_max_results) {
-            (true, _) => Some("No results found.".to_string()),
-            (false, true) => Some("The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.".to_string()),
+            (true, _) => Some(crate::nls::localize_key(Some("vs/base/browser/ui/tree/abstractTree#not found"), "No results found.").into_owned()),
+            (false, true) => Some(crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/views/explorerViewer#searchMaxResultsWarning"), "The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.").into_owned()),
             (false, false) => None,
         };
         find.session = true;
@@ -340,7 +340,7 @@ impl Workbench {
     }
 
     /// The find keys of the Explorer's context (listService.ts `treeFindOpen`, files.ts `explorerFindProviderActive`).
-    pub(super) fn explorer_find_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn explorer_find_context(&self, context: &mut crate::contextkey::KeyContext) {
         context.insert("listSupportsFind".into(), json!(true));
         context.insert("treeFindOpen".into(), json!(self.explorer.find.open));
         context.insert("explorerFindProviderActive".into(), json!(self.folder.as_ref().is_some_and(|tree| tree.is_filtering())));
@@ -555,12 +555,6 @@ fn search_folders(queries: &[(PathBuf, Query, Query)], pattern: &str, fuzzy: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn segment_patterns_match_fuzzy_or_contiguous() {
-        assert_eq!(segment_match_pattern("ts", true), "*t*s*");
-        assert_eq!(segment_match_pattern("ts", false), "*ts*");
-    }
 
     #[test]
     fn label_matches_highlight_the_found_characters() {

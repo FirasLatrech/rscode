@@ -16,6 +16,7 @@ pub mod prompt_input;
 pub mod quick_fix;
 pub mod environment_collection;
 pub mod fixed_dims;
+pub mod flow_control;
 pub mod history;
 pub mod sticky_scroll;
 pub mod marks;
@@ -30,6 +31,7 @@ pub mod skip_shell;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -37,6 +39,7 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use ghostty_vt::{Column, Config, DefaultColors, Line, Point, Rgb, Scroll, SelectionType, Side, Term, TermMode};
 use serde_json::json;
 
+use self::flow_control::{FlowControl, Input};
 use self::pty::{Pty, PtyEvent};
 use self::shell_integration::{BufferPoint, ShellEvent, ShellIntegration};
 
@@ -94,6 +97,8 @@ pub struct TerminalInstance {
     pub fixed_cols: Option<u16>,
     /// The horizontal scroll of a fixed width terminal, in pixels.
     pub scroll_x: f32,
+    /// An immediate scroll takes over from an animated wheel even at the same viewport row.
+    pub scroll_revision: u64,
     /// Text the process asked to put on the clipboard (OSC 52).
     pub clipboard_requests: Vec<String>,
     /// OSC 99 notification sequences, the data after `99;`, for the workbench's handler.
@@ -137,6 +142,25 @@ pub struct TerminalInstance {
     pub statuses: Vec<TerminalStatus>,
     /// xterm `isCursorInitialized`: set by a focus, a key or a screen switch; the cursor draws only after it.
     pub cursor_initialized: bool,
+    /// xterm.js `CompositionHelper`: the text an input method is composing, shown at the cursor and not yet sent.
+    #[cfg(target_os = "macos")]
+    pub preedit: Option<String>,
+    /// A handler from an earlier visit must not commit into this pane after a switch back.
+    #[cfg(target_os = "macos")]
+    pub ime_generation: u64,
+}
+
+/// The pump owns the receiving end for exactly one launch. Dropping its future also
+/// cancels a paused reader, even if the terminal itself is still alive.
+pub struct PtyReceiver {
+    pub events: UnboundedReceiver<PtyEvent>,
+    pub flow: Arc<FlowControl>,
+}
+
+impl Drop for PtyReceiver {
+    fn drop(&mut self) {
+        self.flow.close();
+    }
 }
 
 /// `ITerminalStatus`; `severity` counts as `Severity` does: 0 ignore, 1 info, 2 warning, 3 error.
@@ -145,7 +169,7 @@ pub struct TerminalStatus {
     pub id: &'static str,
     pub severity: u8,
     pub icon: Option<&'static str>,
-    pub tooltip: Option<&'static str>,
+    pub tooltip: Option<std::borrow::Cow<'static, str>>,
 }
 
 /// `ITerminalCommand`: lines are absolute buffer lines, as `BufferPoint` counts them.
@@ -178,13 +202,15 @@ pub struct Processed {
     pub shell_events: Vec<ShellEvent>,
     /// The prompt input changed (`onDidChangeInput`).
     pub input_changed: bool,
+    /// A DEC 2026 synchronized output hold ended during this chunk.
+    pub render_hold_released: bool,
 }
 
 /// terminalProcessManager.ts `ErrorLaunchThresholdDuration`: an exit this soon after launch is a failed launch.
 const ERROR_LAUNCH_THRESHOLD: Duration = Duration::from_millis(500);
 
 impl TerminalInstance {
-    pub fn new(id: u32, launch: ShellLaunchConfig, cols: u16, rows: u16, config: Config) -> (Self, Option<UnboundedReceiver<PtyEvent>>) {
+    pub fn new(id: u32, launch: ShellLaunchConfig, cols: u16, rows: u16, config: Config) -> (Self, Option<PtyReceiver>) {
         let term = Term::new(cols, rows, config);
         // terminalInstance.ts `_updateTitleProperties`: on Windows `path.win32.parse(title).name`, without `.exe`.
         let name = if cfg!(windows) { launch.executable.file_stem() } else { launch.executable.file_name() };
@@ -208,6 +234,7 @@ impl TerminalInstance {
             grid_top: 0.,
             fixed_cols: None,
             scroll_x: 0.,
+            scroll_revision: 0,
             clipboard_requests: Vec::new(),
             osc99_sequences: Vec::new(),
             osc99: osc99::Osc99::default(),
@@ -233,39 +260,65 @@ impl TerminalInstance {
             navigation_highlight: None,
             statuses: Vec::new(),
             cursor_initialized: false,
+            #[cfg(target_os = "macos")]
+            preedit: None,
+            #[cfg(target_os = "macos")]
+            ime_generation: 0,
         };
         let receiver = instance.spawn(cols, rows, false);
         (instance, receiver)
     }
 
     /// The launch's process in a PTY; an extension pty has none.
-    fn spawn(&mut self, cols: u16, rows: u16, conpty_inherit_cursor: bool) -> Option<UnboundedReceiver<PtyEvent>> {
+    fn spawn(&mut self, cols: u16, rows: u16, conpty_inherit_cursor: bool) -> Option<PtyReceiver> {
+        self.pty = None;
         if self.launch.extension_pty {
             return None;
         }
         let (sender, receiver) = unbounded();
+        let flow_control = FlowControl::new();
         let launch = &self.launch;
-        match Pty::spawn(&launch.executable, &launch.args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender) {
+        match Pty::spawn(&launch.executable, &launch.args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
             Ok(pty) => {
                 self.pid = Some(pty.pid);
                 self.pty = Some(pty);
                 self.shell_type = shell_type(&self.process_title);
-                Some(receiver)
+                Some(PtyReceiver { events: receiver, flow: flow_control })
             }
             Err(error) => {
+                flow_control.close();
                 // terminalProcess.ts `_validateCwd` and `_validateExecutable` messages before the spawn fails.
-                let message = format!("The terminal process failed to launch: A native exception occurred during launch ({error}).");
+                let message = crate::nls::localize_args("vs/workbench/contrib/terminal/browser/terminalInstance#launchFailed.errorMessage", "The terminal process failed to launch: {0}.", &[&format!("A native exception occurred during launch ({error})")]);
                 self.spawn_error = Some(message);
                 None
             }
         }
     }
 
+    pub fn preedit(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        return self.preedit.as_deref();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn reset_ime(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.preedit = None;
+            self.ime_generation = self.ime_generation.wrapping_add(1);
+        }
+    }
+
     /// terminalInstance.ts `reuseTerminal`: the next process starts on a new line after `initial_text`, with input on
     /// again; the tab keeps its title and icon (`_staticTitle`, `_icon`) and shell integration its nonce.
-    pub fn reuse(&mut self, launch: ShellLaunchConfig, initial_text: &str, colors: &colors::TerminalColors) -> Option<UnboundedReceiver<PtyEvent>> {
+    pub fn reuse(&mut self, launch: ShellLaunchConfig, initial_text: &str, colors: &colors::TerminalColors) -> Option<PtyReceiver> {
+        self.term.release_render_hold();
         self.process(b"\n\x1b[G", colors);
         self.process(initial_text.as_bytes(), colors);
+        self.reset_ime();
+        self.osc99_sequences.clear();
+        self.osc99 = Default::default();
         self.waiting_on_exit = false;
         self.exit_code = None;
         self.spawn_error = None;
@@ -317,15 +370,18 @@ impl TerminalInstance {
     /// handled where they occur in the stream, so the command output between them is known.
     pub fn process(&mut self, bytes: &[u8], colors: &colors::TerminalColors) -> Processed {
         let text = self.decode(bytes);
-        self.record(json!({ "type": "output", "data": text }));
+        if self.recording.is_some() {
+            self.record(json!({ "type": "output", "data": text }));
+        }
         let mut shell_events = Vec::new();
         let mut fed = 0;
         let mut input_changed = false;
+        let mut render_hold_released = false;
         for sequence in self.shell_integration.scan(&text) {
             if self.shell_integration.executing() && sequence.start > fed {
                 self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..sequence.start].to_owned()));
             }
-            self.feed(&text[fed..sequence.end], colors);
+            render_hold_released |= self.feed(&text[fed..sequence.end], colors);
             fed = sequence.end;
             if let Some(data) = sequence.payload.strip_prefix("99;") {
                 self.osc99_sequences.push(data.to_owned());
@@ -354,12 +410,12 @@ impl TerminalInstance {
         if self.shell_integration.executing() && fed < text.len() {
             self.push_shell_event(&mut shell_events, ShellEvent::ExecutionData(text[fed..].to_owned()));
         }
-        self.feed(&text[fed..], colors);
+        render_hold_released |= self.feed(&text[fed..], colors);
         input_changed |= self.prompt_input.sync(&self.term);
-        if input_changed {
+        if input_changed && self.recording.is_some() {
             self.record(json!({ "type": "promptInputChange", "data": self.prompt_input.get_combined_string(false) }));
         }
-        Processed { text, shell_events, input_changed }
+        Processed { text, shell_events, input_changed, render_hold_released }
     }
 
     /// Keeps `commands` and `cwds` as the command and cwd detection capabilities do, then queues the event.
@@ -433,8 +489,8 @@ impl TerminalInstance {
     }
 
     /// The OSC 4, 10, 11 and 12 queries answer with the theme's colors and `CSI 14 t` with the cell size, so both
-    /// are set before the text is parsed.
-    fn feed(&mut self, text: &str, colors: &colors::TerminalColors) {
+    /// are set before the text is parsed. Returns whether a DEC 2026 render hold ended while parsing.
+    fn feed(&mut self, text: &str, colors: &colors::TerminalColors) -> bool {
         let rgb = |color: gpui::Rgba| {
             let byte = |channel: f32| (channel * 255.).round() as u8;
             Rgb { r: byte(color.r), g: byte(color.g), b: byte(color.b) }
@@ -444,12 +500,13 @@ impl TerminalInstance {
         self.term.advance(text.as_bytes());
         let effects = self.term.take_effects();
         if !effects.pty_write.is_empty() {
-            self.write_to_pty(&effects.pty_write);
+            self.write_to_pty(effects.pty_write, Input::Reply);
         }
         if let Some(title) = effects.title {
             self.sequence_title = Some(title).filter(|title| !title.is_empty());
         }
         self.bell |= effects.bell;
+        effects.render_hold_released
     }
 
     /// ClipboardAddon's `_setOrReportClipboard`: `?` queries the clipboard, anything else is base64 text for it.
@@ -468,6 +525,9 @@ impl TerminalInstance {
 
     /// The chunk as text; a character cut at its end waits for the next chunk (the PTY reads in 64 KiB pieces).
     fn decode(&mut self, bytes: &[u8]) -> String {
+        if self.utf8_tail.is_empty() && let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_owned();
+        }
         let mut data = std::mem::take(&mut self.utf8_tail);
         data.extend_from_slice(bytes);
         let complete = match std::str::from_utf8(&data) {
@@ -503,11 +563,16 @@ impl TerminalInstance {
     pub fn refresh_process(&mut self) -> bool {
         let Some(pty) = &self.pty else { return false };
         let (process, cwd) = (pty.foreground_process(), pty.cwd());
-        let changed = process.as_ref().is_some_and(|process| *process != self.process_title) || cwd != self.cwd;
-        if let Some(process) = process {
-            self.shell_type = shell_type(&process);
+        let process = process.as_deref();
+        // node-pty unixTerminal.ts `process` falls back to the launch file if /proc has no name.
+        #[cfg(target_os = "linux")]
+        let process = process.or_else(|| self.launch.executable.to_str());
+        let title = process.map(process_name);
+        let changed = title.is_some_and(|title| title != self.process_title) || cwd != self.cwd;
+        if let (Some(process), Some(title)) = (process, title) {
+            self.shell_type = shell_type(process);
             self.prompt_input.set_is_fish(self.shell_type == Some("fish"));
-            self.process_title = process;
+            self.process_title = title.to_owned();
         }
         self.cwd = cwd;
         changed
@@ -518,6 +583,7 @@ impl TerminalInstance {
     }
 
     pub fn exited(&mut self, code: Option<i32>) {
+        self.reset_ime();
         self.exit_code = Some(code);
         self.pty = None;
     }
@@ -532,7 +598,7 @@ impl TerminalInstance {
         let now = Instant::now();
         let replies: Vec<String> = self.auto_responders.iter_mut().filter_map(|responder| responder.feed(data, now)).collect();
         for reply in replies {
-            self.write_to_pty(reply.as_bytes());
+            self.write_to_pty(reply.into_bytes(), Input::Reply);
         }
     }
 
@@ -540,9 +606,12 @@ impl TerminalInstance {
     pub fn input(&mut self, data: &str) {
         self.cursor_initialized = true;
         self.current_mark = marks::CurrentMark::Bottom;
-        self.record(json!({ "type": "input", "data": data }));
+        if self.recording.is_some() {
+            self.record(json!({ "type": "input", "data": data }));
+        }
         self.last_input_event = Some(data.to_owned());
-        self.write_input(data);
+        self.write_to_pty(data.as_bytes().to_vec(), Input::User);
+        self.follow_input(data);
     }
 
     /// `record` of Record Terminal Session: the event goes to the recording, if one runs.
@@ -553,11 +622,10 @@ impl TerminalInstance {
         }
     }
 
-    fn write_input(&mut self, data: &str) {
-        self.term.scroll_display(Scroll::Bottom);
+    fn follow_input(&mut self, data: &str) {
+        self.scroll(Scroll::Bottom);
         self.term.clear_selection();
         self.prompt_input.user_input(data);
-        self.write_to_pty(data.as_bytes());
         if let Some(on_input) = &mut self.on_input {
             on_input();
         }
@@ -569,8 +637,23 @@ impl TerminalInstance {
         if should_execute && !text.ends_with('\r') {
             text.push('\r');
         }
-        self.record(json!({ "type": "sendText", "data": text }));
-        self.write_input(&text);
+        self.write_to_pty(text.as_bytes().to_vec(), Input::User);
+        self.sent_text(&text);
+    }
+
+    /// terminal.notification.contribution.ts writeToProcess uses sendText(data, false).
+    /// OSC 99 responses are already single-line and must share the parser's reply budget.
+    pub fn answer_notification(&mut self, text: &str) {
+        if self.write_to_pty(text.as_bytes().to_vec(), Input::Reply) {
+            self.sent_text(text);
+        }
+    }
+
+    fn sent_text(&mut self, text: &str) {
+        if self.recording.is_some() {
+            self.record(json!({ "type": "sendText", "data": text }));
+        }
+        self.follow_input(text);
     }
 
     /// xterm.js `paste`: line breaks become carriage returns, wrapped in bracketed paste mode markers when the
@@ -585,15 +668,18 @@ impl TerminalInstance {
     pub fn answer_clipboard_loads(&mut self, text: &str) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(text);
         for selection in std::mem::take(&mut self.clipboard_loads) {
-            self.write_to_pty(format!("\x1b]52;{selection};{encoded}\x07").as_bytes());
+            self.write_to_pty(format!("\x1b]52;{selection};{encoded}\x07").into_bytes(), Input::Reply);
         }
     }
 
-    fn write_to_pty(&mut self, data: &[u8]) {
-        if let Some(pty) = &mut self.pty {
-            pty.write(data);
+    fn write_to_pty(&mut self, data: Vec<u8>, source: Input) -> bool {
+        if let Some(pty) = &self.pty {
+            pty.flow.write(data, source)
         } else if let Some(process_input) = &mut self.process_input {
-            process_input(&String::from_utf8_lossy(data));
+            process_input(&String::from_utf8_lossy(&data));
+            true
+        } else {
+            false
         }
     }
 
@@ -623,6 +709,11 @@ impl TerminalInstance {
         self.pty = None;
     }
 
+    /// Reuse and reload can give the same numeric id to a new shell while old events are queued.
+    pub fn owns_pty(&self, flow: &FlowControl) -> bool {
+        self.pty.as_ref().is_some_and(|pty| std::ptr::eq(pty.flow.as_ref(), flow))
+    }
+
     /// terminalInstance.ts `parseExitResult`: the message of a non-zero exit, worded for a failed launch when the
     /// process ended within `ErrorLaunchThresholdDuration`.
     pub fn exit_message(&self, code: i32) -> Option<String> {
@@ -632,16 +723,16 @@ impl TerminalInstance {
         // An extension pty has no executable: the message names no command line.
         if self.launch.extension_pty {
             return Some(match self.failed_during_launch() {
-                true => format!("The terminal process failed to launch (exit code: {code})."),
-                false => format!("The terminal process terminated with exit code: {code}."),
+                true => crate::nls::localize_args("vs/workbench/contrib/terminal/browser/terminalInstance#launchFailed.exitCodeOnly", "The terminal process failed to launch (exit code: {0}).", &[&code.to_string()]),
+                false => crate::nls::localize_args("vs/workbench/contrib/terminal/browser/terminalInstance#terminated.exitCodeOnly", "The terminal process terminated with exit code: {0}.", &[&code.to_string()]),
             });
         }
         let mut command_line = self.launch.executable.to_string_lossy().into_owned();
         // `args.map(a => ` '${a}'`).join()`: Array.join's default separator is a comma.
         command_line += &self.launch.args.iter().map(|arg| format!(" '{arg}'")).collect::<Vec<_>>().join(",");
         Some(match self.failed_during_launch() {
-            true => format!("The terminal process \"{command_line}\" failed to launch (exit code: {code})."),
-            false => format!("The terminal process \"{command_line}\" terminated with exit code: {code}."),
+            true => crate::nls::localize_args("vs/workbench/contrib/terminal/browser/terminalInstance#launchFailed.exitCodeAndCommandLine", "The terminal process \"{0}\" failed to launch (exit code: {1}).", &[&command_line, &code.to_string()]),
+            false => crate::nls::localize_args("vs/workbench/contrib/terminal/browser/terminalInstance#terminated.exitCodeAndCommandLine", "The terminal process \"{0}\" terminated with exit code: {1}.", &[&command_line, &code.to_string()]),
         })
     }
 
@@ -658,8 +749,9 @@ impl TerminalInstance {
 
     /// xterm.js `clear`: the cursor's line becomes the buffer's first and the scrollback goes.
     pub fn clear(&mut self) {
+        self.term.release_render_hold();
         let cursor = self.term.cursor().point;
-        self.term.scroll_display(Scroll::Bottom);
+        self.scroll(Scroll::Bottom);
         // SU (no scrollback in a full scroll region), ED 3 and CUP, as xterm.js `clear` moves the lines.
         let lines = cursor.line.0;
         let sequences = format!("{}\x1b[3J\x1b[1;{}H", if lines > 0 { format!("\x1b[{lines}S") } else { String::new() }, cursor.column.0 + 1);
@@ -673,6 +765,7 @@ impl TerminalInstance {
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {
+        self.scroll_revision = self.scroll_revision.wrapping_add(1);
         self.term.scroll_display(scroll);
     }
 
@@ -789,6 +882,16 @@ pub fn escape_non_windows_path(path: &str, shell_type: Option<&str>) -> String {
     }
 }
 
+/// terminalInstance.ts `_updateTitleProperties`, `TitleEventSource.Process`: the file name of a path, as Linux gives the
+/// process's first argument, else the first word. Windows cut it already (`conpty::process_name`).
+fn process_name(process: &str) -> &str {
+    match process {
+        _ if cfg!(windows) => process,
+        path if path.starts_with('/') => path.trim_end_matches('/').rsplit('/').next().unwrap_or_default(),
+        command => command.split(' ').next().unwrap_or_default(),
+    }
+}
+
 pub fn shell_type(process: &str) -> Option<&'static str> {
     // `_updateTitle` drops a leading `-` of a login shell and the path.
     let name = process.trim_start_matches('-').rsplit('/').next().unwrap_or_default();
@@ -868,7 +971,13 @@ pub fn one_line(text: &str) -> String {
 
 /// terminalClipboard.ts `shouldPasteTerminalText`'s buttons, with their `&&` mnemonics: Paste, Paste as one line,
 /// Cancel.
-pub const PASTE_BUTTONS: [&str; 3] = ["&&Paste", "Paste as &&one line", "Cancel"];
+pub fn paste_buttons() -> [std::borrow::Cow<'static, str>; 3] {
+    [
+        crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#multiLinePasteButton"), "&&Paste"),
+        crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#multiLinePasteButton.oneLine"), "Paste as &&one line"),
+        crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel"),
+    ]
+}
 
 /// terminalClipboard.ts `displayItemsCount`.
 const PASTE_PREVIEW_LINES: usize = 3;
@@ -878,7 +987,7 @@ const PASTE_PREVIEW_LINE_LENGTH: usize = 30;
 /// terminalClipboard.ts `shouldPasteTerminalText`'s prompt: its message for `count` lines and the preview of the
 /// first `PASTE_PREVIEW_LINES`, each cut at `PASTE_PREVIEW_LINE_LENGTH`.
 pub fn paste_prompt(count: usize, preview: &[String]) -> (String, String) {
-    let mut detail = "Preview:".to_owned();
+    let mut detail = crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#preview"), "Preview:").into_owned();
     for line in preview.iter().take(PASTE_PREVIEW_LINES) {
         detail.push('\n');
         if line.encode_utf16().count() <= PASTE_PREVIEW_LINE_LENGTH {
@@ -902,7 +1011,7 @@ pub fn paste_prompt(count: usize, preview: &[String]) -> (String, String) {
     if count > PASTE_PREVIEW_LINES {
         detail.push_str("\n…");
     }
-    (format!("Are you sure you want to paste {count} lines of text into the terminal?"), detail)
+    (crate::nls::localize_args("vs/workbench/contrib/terminalContrib/clipboard/browser/terminalClipboard#confirmMoveTrashMessageFilesAndDirectories", "Are you sure you want to paste {0} lines of text into the terminal?", &[&count.to_string()]), detail)
 }
 
 fn paste_data(text: &str, bracketed: bool) -> String {

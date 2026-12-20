@@ -21,9 +21,9 @@ use crate::workbench::editor_options::DEFINITION_LINK_OPENS_IN_PEEK;
 pub(super) struct SymbolKind {
     pub register: &'static str,
     provide: &'static str,
-    title: &'static str,
-    no_result_word: &'static str,
-    no_result: &'static str,
+    title: (&'static str, &'static str),
+    no_result_word: (&'static str, &'static str),
+    no_result: (&'static str, &'static str),
     setting: &'static str,
     context_key: &'static str,
 }
@@ -31,45 +31,45 @@ pub(super) struct SymbolKind {
 pub(super) const DEFINITION: SymbolKind = SymbolKind {
     register: "$registerDefinitionSupport",
     provide: "$provideDefinition",
-    title: "Definitions",
-    no_result_word: "No definition found for '{0}'",
-    no_result: "No definition found",
+    title: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#def.title", "Definitions"),
+    no_result_word: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#noResultWord", "No definition found for '{0}'"),
+    no_result: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#generic.noResults", "No definition found"),
     setting: "Definition",
     context_key: "editorHasDefinitionProvider",
 };
 const DECLARATION: SymbolKind = SymbolKind {
     register: "$registerDeclarationSupport",
     provide: "$provideDeclaration",
-    title: "Declarations",
-    no_result_word: "No declaration found for '{0}'",
-    no_result: "No declaration found",
+    title: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#decl.title", "Declarations"),
+    no_result_word: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#decl.noResultWord", "No declaration found for '{0}'"),
+    no_result: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#decl.generic.noResults", "No declaration found"),
     setting: "Declaration",
     context_key: "editorHasDeclarationProvider",
 };
 const TYPE_DEFINITION: SymbolKind = SymbolKind {
     register: "$registerTypeDefinitionSupport",
     provide: "$provideTypeDefinition",
-    title: "Type Definitions",
-    no_result_word: "No type definition found for '{0}'",
-    no_result: "No type definition found",
+    title: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#typedef.title", "Type Definitions"),
+    no_result_word: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#goToTypeDefinition.noResultWord", "No type definition found for '{0}'"),
+    no_result: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#goToTypeDefinition.generic.noResults", "No type definition found"),
     setting: "TypeDefinition",
     context_key: "editorHasTypeDefinitionProvider",
 };
 const IMPLEMENTATION: SymbolKind = SymbolKind {
     register: "$registerImplementationSupport",
     provide: "$provideImplementation",
-    title: "Implementations",
-    no_result_word: "No implementation found for '{0}'",
-    no_result: "No implementation found",
+    title: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#impl.title", "Implementations"),
+    no_result_word: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#goToImplementation.noResultWord", "No implementation found for '{0}'"),
+    no_result: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#goToImplementation.generic.noResults", "No implementation found"),
     setting: "Implementation",
     context_key: "editorHasImplementationProvider",
 };
 pub(super) const REFERENCES: SymbolKind = SymbolKind {
     register: "$registerReferenceSupport",
     provide: "$provideReferences",
-    title: "References",
-    no_result_word: "No references found for '{0}'",
-    no_result: "No references found",
+    title: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#ref.title", "References"),
+    no_result_word: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#references.no", "No references found for '{0}'"),
+    no_result: ("vs/editor/contrib/gotoSymbol/browser/goToCommands#references.noGeneric", "No references found"),
     setting: "Reference",
     context_key: "editorHasReferenceProvider",
 };
@@ -159,7 +159,7 @@ impl Workbench {
     }
 
     /// The provider context keys of editorContextKeys.ts and symbolNavigation.ts `hasSymbols`.
-    pub(super) fn goto_symbol_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn goto_symbol_context(&self, context: &mut crate::contextkey::KeyContext) {
         context.insert("hasSymbols".into(), json!(self.goto_symbol.navigation.is_some()));
         let Some(editor) = self.editors.active() else { return };
         let uri = editor.document().uri();
@@ -252,7 +252,7 @@ impl Workbench {
             Some(generic) => Task::ready(generic.locations.clone()),
             None => self.provide_locations(action.kind, editor, position, action.compact, cx),
         };
-        let title = if generic.is_some() { "Locations" } else { action.kind.title };
+        let title = if generic.is_some() { crate::nls::localize_key(Some("vs/editor/contrib/gotoSymbol/browser/goToCommands#generic.title"), "Locations") } else { crate::nls::localize_key(Some(action.kind.title.0), action.kind.title.1) };
         let task = self.show_editor_progress_while(task, super::editor_progress::SHOW_WHILE_DELAY, cx);
         let operation = self.start_cancellable_operation();
         cx.spawn_in(window, async move |workbench, cx| {
@@ -261,7 +261,7 @@ impl Workbench {
                 if super::editor_state::is_cancelled(&operation) || workbench.editors.active().is_none_or(|editor| (editor.model_id, editor.text_model().version_id, editor.selection().head) != state) {
                     return;
                 }
-                workbench.symbol_navigation_result(action, ReferencesModel::new(links, title), generic, anchor, window, cx);
+                workbench.symbol_navigation_result(action, ReferencesModel::new(links, &title), generic, anchor, window, cx);
             });
         })
         .detach();
@@ -279,8 +279,8 @@ impl Workbench {
                     None => return,
                 },
                 None => match editor.document().word_at(&self.languages, head.line, head.column) {
-                    Some(word) => action.kind.no_result_word.replace("{0}", &line.chars().skip(word.start).take(word.len()).collect::<String>()),
-                    None => action.kind.no_result.to_string(),
+                    Some(word) => crate::nls::localize_args(action.kind.no_result_word.0, action.kind.no_result_word.1, &[&line.chars().skip(word.start).take(word.len()).collect::<String>()]),
+                    None => crate::nls::localize_key(Some(action.kind.no_result.0), action.kind.no_result.1).into_owned(),
                 },
             };
             return self.show_editor_message(vec![MessagePart::text(message)], cx);
@@ -309,16 +309,20 @@ impl Workbench {
         }
         let first = model.first_reference().expect("not empty");
         let peek = model.references.len() > 1 && preference == "gotoAndPeek";
-        if !self.open_reference(&model.references[first].location, action.open_to_side, !peek, window, cx) {
-            return;
-        }
-        if peek {
-            let selection = self.editors.active().expect("just opened").selection();
-            return self.open_references_peek(model, selection.start()..selection.end(), false, window, cx);
-        }
-        if preference == "goto" {
-            self.put_symbol_navigation(model, first, window, cx);
-        }
+        let location = model.references[first].location.clone();
+        // A location in a content provider's document (`jar:` of the Kotlin server) opens once its model is resolved.
+        self.with_host_text(location.resource.clone(), window, cx, move |workbench, window, cx| {
+            if !workbench.open_reference(&location, action.open_to_side, !peek, window, cx) {
+                return;
+            }
+            if peek {
+                let selection = workbench.editors.active().expect("just opened").selection();
+                return workbench.open_references_peek(model, selection.start()..selection.end(), false, window, cx);
+            }
+            if preference == "goto" {
+                workbench.put_symbol_navigation(model, first, window, cx);
+            }
+        });
     }
 
     /// `_openReference`: the target selection range (or the range) collapsed to its start, revealed near the top
@@ -443,8 +447,8 @@ impl Workbench {
         let (current, total) = (index + 1, model.references.len());
         let key = self.keybindings.resolver.lookup_primary_keybinding("editor.gotoNextSymbolFromResult", &self.key_context(window));
         let message = match key {
-            Some(item) => format!("Symbol {current} of {total}, {} for next", crate::keybindings::label(&item.keybinding)),
-            None => format!("Symbol {current} of {total}"),
+            Some(item) => crate::nls::localize_args("vs/editor/contrib/gotoSymbol/browser/symbolNavigation#location.kb", "Symbol {0} of {1}, {2} for next", &[&current.to_string(), &total.to_string(), &crate::keybindings::label(&item.keybinding)]),
+            None => crate::nls::localize_args("vs/editor/contrib/gotoSymbol/browser/symbolNavigation#location", "Symbol {0} of {1}", &[&current.to_string(), &total.to_string()]),
         };
         // `INotificationService.status` without `hideAfter`: it stays until the navigation resets.
         self.status_message = Some((message, Task::ready(())));
@@ -457,9 +461,11 @@ impl Workbench {
         *index = (*index + 1) % model.references.len();
         let location = model.references[*index].location.clone();
         self.show_symbol_navigation_message(window, cx);
-        let navigation = self.goto_symbol.navigation.take();
-        self.open_reference(&location, false, false, window, cx);
-        self.goto_symbol.navigation = navigation;
+        self.with_host_text(location.resource.clone(), window, cx, move |workbench, window, cx| {
+            let navigation = workbench.goto_symbol.navigation.take();
+            workbench.open_reference(&location, false, false, window, cx);
+            workbench.goto_symbol.navigation = navigation;
+        });
     }
 
     /// The `EditorState` listener, run on every render: a cursor outside every result of its file resets.

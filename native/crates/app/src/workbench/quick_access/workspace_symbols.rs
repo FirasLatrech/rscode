@@ -77,7 +77,7 @@ impl Workbench {
         let Some(symbols) = self.quick_access.workspace_symbols.as_ref().and_then(|state| state.symbols.as_ref()) else { return Some((Vec::new(), Vec::new(), true)) };
         let (entries, picks) = workspace_symbol_entries(symbols, &query, |uri| self.workspace_symbol_path(uri));
         if picks.is_empty() {
-            let no_results = Item { handle: 0, label: NO_RESULTS.into(), ..Item::default() };
+            let no_results = Item { handle: 0, label: crate::nls::localize_key(Some("vs/workbench/contrib/search/browser/symbolsQuickAccess#noSymbolResults"), NO_RESULTS).into_owned(), ..Item::default() };
             return Some((vec![Entry::Item(no_results)], vec![Accept::Nothing], false));
         }
         Some((entries, picks.into_iter().map(Accept::WorkspaceSymbol).collect(), false))
@@ -151,7 +151,9 @@ impl Workbench {
                 let start = &location["range"];
                 let selection = json!({ "startLineNumber": start["startLineNumber"], "startColumn": start["startColumn"], "endLineNumber": start["startLineNumber"], "endColumn": start["startColumn"] });
                 let pinned = in_background || workbench.setting("workbench.editor.enablePreviewFromQuickOpen") != true || workbench.setting("workbench.editor.enablePreview") == false;
-                let _ = workbench.try_show_text_document(&location["uri"], &json!({ "selection": selection, "pinned": pinned, "preserveFocus": in_background }), window, cx);
+                let options = json!({ "selection": selection, "pinned": pinned, "preserveFocus": in_background });
+                let resource = location["uri"].clone();
+                workbench.with_host_text(resource.clone(), window, cx, move |workbench, window, cx| drop(workbench.try_show_text_document(&resource, &options, window, cx)));
             });
         })
         .detach();

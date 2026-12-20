@@ -1,6 +1,6 @@
 //! Headless check of the extension host seam: start the host on Bun or Node, complete the handshake,
 //! round-trip one call each way, then activate every built-in extension that carries code.
-//! Prints a JSON report; port/tools/exthost-compare.ts diffs the Bun and Node reports.
+//! Prints a JSON report for comparing runs on Bun and Node.
 //! `--install-vsix <file>` and `--uninstall <id>`, in order, then change the running host as the workbench does.
 
 use std::path::PathBuf;
@@ -135,6 +135,7 @@ fn main() -> anyhow::Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     drop(session);
+    exthost::wait_for_exits();
     let _ = std::fs::remove_dir_all(&user_data);
     let _: Value = report;
     Ok(())

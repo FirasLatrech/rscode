@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::auto_save::SaveReason;
 use super::host_requests::range as model_range;
+use super::actions::CloseOrigin;
 use super::text_files::SaveOptions;
 use super::text_input::SavePhase;
 use super::model_events::Cursor;
@@ -58,6 +59,7 @@ enum FormattingKind {
 pub(super) struct ModelKey {
     scheme: String,
     path: PathBuf,
+    close: Option<std::rc::Rc<CloseOrigin>>,
 }
 
 #[derive(Default)]
@@ -117,7 +119,7 @@ impl Workbench {
     }
 
     /// `editorHasDocumentFormattingProvider` and its relatives (editorContextKeys.ts, `EditorContextKeysManager`).
-    pub(super) fn format_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn format_context(&self, context: &mut crate::contextkey::KeyContext) {
         let Some(editor) = self.editors.active() else { return };
         let document = self.document_formatters(editor).len();
         let range = self.range_formatters(editor).len();
@@ -175,7 +177,7 @@ impl Workbench {
 
     fn active_model_key(&self) -> Option<ModelKey> {
         let editor = self.editors.active()?;
-        Some(ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone() })
+        Some(ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone(), close: None })
     }
 
     /// `FormatDocumentAction.run`: the selected formatter for the document.
@@ -297,8 +299,8 @@ impl Workbench {
             return self.execute_command("editor.action.formatDocument", vec![], window, cx);
         }
         let language = editor.document().language_id.clone();
-        let message = format!("There is no formatter for '{language}' files installed.");
-        let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &["Install Formatter...", "Cancel"], None, cx);
+        let message = crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsNone#no.provider", "There is no formatter for '{0}' files installed.", &[&language]);
+        let answer = dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &message, None, &[&crate::menus::mnemonic_menu_label(&crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsNone#install.formatter"), "&&Install Formatter...")), &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx);
         let workbench = cx.entity().downgrade();
         let task = window.spawn(cx, async move |cx| {
             if answer.await.is_ok_and(|(button, _)| button == 0) {
@@ -345,7 +347,7 @@ impl Workbench {
         let key = key.clone();
         if mode == Mode::Explicit {
             return cx.spawn(async move |workbench, cx| {
-                let answer = window.update(cx, |_, window, cx| dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, "Configure Default Formatter", Some(&message), &["Configure...", "Cancel"], None, cx)).ok()?;
+                let answer = window.update(cx, |_, window, cx| dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Info, &crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#miss"), "Configure Default Formatter"), Some(&message), &[&crate::menus::mnemonic_menu_label(&crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#do.config"), "&&Configure...")), &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx)).ok()?;
                 if !answer.await.is_ok_and(|(button, _)| button == 0) {
                     return None;
                 }
@@ -354,7 +356,7 @@ impl Workbench {
         }
         let mut notification = Notification::new(Severity::Info, message);
         notification.priority = Priority::Silent;
-        notification.primary = vec![Action { id: "workbench.notification.choice.0".into(), label: "Configure...".into(), run: Run::Reply(0) }];
+        notification.primary = vec![Action { id: "workbench.notification.choice.0".into(), label: crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#do.config.notification"), "Configure...").into_owned(), run: Run::Reply(0) }];
         let (sender, receiver) = oneshot::channel();
         if let Some(notification_key) = self.notify(notification) {
             self.notifications.replies.insert(notification_key, sender);
@@ -382,14 +384,14 @@ impl Workbench {
                 if let Some(extension) = self.extensions.iter().find(|extension| extension.id.eq_ignore_ascii_case(id)) {
                     let name = extension.description["displayName"].as_str().or(extension.description["name"].as_str()).unwrap_or(id);
                     return Err(match kind {
-                        FormattingKind::File => format!("Extension '{name}' is configured as formatter but it cannot format '{language_name}'-files"),
-                        FormattingKind::Selection => format!("Extension '{name}' is configured as formatter but it can only format '{language_name}'-files as a whole, not selections or parts of it."),
+                        FormattingKind::File => crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsMultiple#miss.1", "Extension '{0}' is configured as formatter but it cannot format '{1}'-files", &[&name, &language_name]),
+                        FormattingKind::Selection => crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsMultiple#miss.2", "Extension '{0}' is configured as formatter but it can only format '{1}'-files as a whole, not selections or parts of it.", &[&name, &language_name]),
                     });
                 }
-                Err(format!("Extension '{id}' is configured as formatter but not available. Select a different default formatter to continue."))
+                Err(crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsMultiple#config.bad", "Extension '{0}' is configured as formatter but not available. Select a different default formatter to continue.", &[&id]))
             }
             None if formatters.len() == 1 => Ok(formatters[0].clone()),
-            None => Err(format!("There are multiple formatters for '{}' files. One of them should be configured as default formatter.", maybe_quotes(language_name))),
+            None => Err(crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsMultiple#config.needed", "There are multiple formatters for '{0}' files. One of them should be configured as default formatter.", &[&maybe_quotes(language_name)])),
         }
     }
 
@@ -409,15 +411,15 @@ impl Workbench {
             .enumerate()
             .map(|(index, formatter)| {
                 let is_default = default_formatter.as_str().is_some_and(|id| formatter.extension_id.eq_ignore_ascii_case(id));
-                Entry::Item(Item { handle: index as i64, label: formatter.display_name.clone(), description: is_default.then(|| "(default)".to_owned()), ..Item::default() })
+                Entry::Item(Item { handle: index as i64, label: formatter.display_name.clone(), description: is_default.then(|| crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#def"), "(default)").into_owned()), ..Item::default() })
             })
             .collect();
         let default_index = formatters.iter().position(|formatter| default_formatter.as_str().is_some_and(|id| formatter.extension_id.eq_ignore_ascii_case(id)));
         let configure = formatters.len() as i64;
         entries.push(Entry::Separator(None));
-        entries.push(Entry::Item(Item { handle: configure, label: "Configure Default Formatter...".into(), ..Item::default() }));
+        entries.push(Entry::Item(Item { handle: configure, label: crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#config"), "Configure Default Formatter...").into_owned(), ..Item::default() }));
         let mut input = QuickInput::new(0, Kind::QuickPick);
-        input.placeholder = Some("Select a formatter".into());
+        input.placeholder = Some(crate::nls::localize_key(Some("vs/workbench/contrib/format/browser/formatActionsMultiple#format.placeHolder"), "Select a formatter").into_owned());
         input.set_items(entries);
         if let Some(index) = default_index {
             input.set_active_items(&[index as i64]);
@@ -527,14 +529,14 @@ impl Workbench {
     /// Position)` and `TextModelCancellationTokenSource` watch.
     fn edit_state(&self, key: &ModelKey) -> (u32, Option<Position>) {
         let editor = self.editors.model(&key.scheme, &key.path).expect("a formatted model");
-        let shown = self.editors.active().is_some_and(|active| active.document().is(&key.scheme, &key.path));
+        let shown = key.close.is_none() && self.editors.active().is_some_and(|active| active.document().is(&key.scheme, &key.path));
         (editor.text_model().version_id, shown.then(|| editor.selection().head))
     }
 
     /// `computeMoreMinimalEdits` of each list, then `FormattingEdit.execute` between undo stops (explicit) with the
     /// cursor's relative position kept, and the cursor revealed when outside the viewport.
     fn apply_formatting_edits(&mut self, key: &ModelKey, state: (u32, Option<Position>), lists: Vec<Value>, mode: Mode, cx: &mut Context<Self>) -> bool {
-        if self.edit_state(key) != state {
+        if key.close.as_ref().is_some_and(|guard| !guard.is_current(self)) || self.edit_state(key) != state {
             return false;
         }
         let viewport = self.editors.viewport;
@@ -574,6 +576,7 @@ impl Workbench {
         }
         scroll.restore_relative_cursor(editor, viewport);
         let changes: Vec<ContentChanged> = [eol_change, change].into_iter().flatten().collect();
+        if let Some(guard) = &key.close { guard.changed(self); }
         if !shown {
             for change in changes {
                 self.model_content_changed(Some(change), crate::workbench::model_events::Cursor::model_change(), cx);
@@ -660,7 +663,7 @@ impl Workbench {
             Some(range) => self.range_formatters(editor).into_iter().map(|formatter| ("$provideDocumentRangeFormattingEdits", vec![json!(formatter.handle), uri.clone(), range.clone(), options.clone()])).collect(),
         };
         let call = self.host.caller();
-        let key = ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone() };
+        let key = ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone(), close: None };
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             for (method, args) in calls {
@@ -689,7 +692,7 @@ impl Workbench {
         };
         let options = args.get(3).cloned().unwrap_or_else(|| formatting_options(editor));
         let call = self.host.call_cancellable("ExtHostLanguageFeatures", "$provideOnTypeFormattingEdits", vec![json!(handle), uri, args.get(1).cloned().unwrap_or_default(), args.get(2).cloned().unwrap_or_default(), options]);
-        let key = ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone() };
+        let key = ModelKey { scheme: editor.document().scheme.clone(), path: editor.document().path.clone(), close: None };
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let edits = match call.await {
@@ -727,7 +730,7 @@ impl Workbench {
     /// `FormatOnSaveParticipant.participate`: with `editor.formatOnSave` (not on auto save) the participants before it
     /// run, then the selected formatter formats the file, or its modified lines by `editor.formatOnSaveMode`; `None`
     /// when it does not run.
-    pub(super) fn format_on_save(&mut self, scheme: &str, path: &std::path::Path, reason: SaveReason, cx: &mut Context<Self>) -> Option<Task<()>> {
+    pub(super) fn format_on_save(&mut self, scheme: &str, path: &std::path::Path, reason: SaveReason, close: Option<std::rc::Rc<CloseOrigin>>, cx: &mut Context<Self>) -> Option<Task<()>> {
         // A save on window change runs while no window is active; the port has one window per process.
         let window = cx.active_window().or_else(|| cx.windows().first().copied())?;
         let editor = self.editors.model(scheme, path)?;
@@ -737,7 +740,8 @@ impl Workbench {
         self.run_save_participants(scheme, path, reason, SavePhase::BeforeFormat, cx);
         let editor = self.editors.model(scheme, path)?;
         let mode = self.language_setting(editor, "editor.formatOnSaveMode");
-        let key = ModelKey { scheme: scheme.to_owned(), path: path.to_owned() };
+        if let Some(guard) = &close { guard.changed(self); }
+        let key = ModelKey { scheme: scheme.to_owned(), path: path.to_owned(), close };
         match mode.as_str() {
             Some("modifications") | Some("modificationsIfAvailable") => match self.modified_ranges(&key) {
                 None if mode == "modificationsIfAvailable" => Some(self.format_document_with_selected_provider(key, Mode::Silent, window, cx)),
@@ -756,8 +760,12 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             format.await;
             let saved = workbench.update(cx, |workbench, cx| {
+                if options.close_guard().is_some_and(|guard| !guard.is_current(workbench)) {
+                    return super::host_requests::saved_already(false);
+                }
                 if workbench.editors.model(&scheme, &path).is_some() {
                     workbench.run_save_participants(&scheme, &path, reason, SavePhase::AfterFormat, cx);
+                    if let Some(guard) = options.close_guard() { guard.changed(workbench); }
                 }
                 workbench.save_model_with(scheme, path, reason, SaveOptions { skip_participants: true, ..options }, cx)
             });
@@ -806,7 +814,7 @@ async fn pick_and_persist_default_formatter(workbench: WeakEntity<Workbench>, wi
                 })
                 .collect();
             let mut input = QuickInput::new(0, Kind::QuickPick);
-            input.placeholder = Some(format!("Select a default formatter for '{}' files", maybe_quotes(&language_name)));
+            input.placeholder = Some(crate::nls::localize_args("vs/workbench/contrib/format/browser/formatActionsMultiple#select", "Select a default formatter for '{0}' files", &[&maybe_quotes(&language_name)]));
             input.set_items(entries);
             Some(workbench.choose(input, window, cx))
         }))

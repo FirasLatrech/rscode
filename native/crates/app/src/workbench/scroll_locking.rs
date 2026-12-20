@@ -39,13 +39,14 @@ impl Workbench {
             self.locked_scroll_panes.clear();
             return;
         }
+        let text = crate::nls::localize_key(Some("vs/workbench/contrib/scrollLocking/browser/scrollLocking#mouseScrolllingLocked"), "Scrolling Locked").into_owned();
         let entry = StatusEntry {
             entry_id: ENTRY_ID.into(),
             extension_id: None,
             id: ENTRY_ID.into(),
-            name: "Scrolling Locked".into(),
-            text: "Scrolling Locked".into(),
-            tooltip: Some("Lock Scrolling Enabled".into()),
+            name: text.clone(),
+            text,
+            tooltip: Some(serde_json::Value::String(crate::nls::localize_key(Some("vs/workbench/contrib/scrollLocking/browser/scrollLocking#mouseLockScrollingEnabled"), "Lock Scrolling Enabled").into_owned())),
             command: Some(json!(TOGGLE)),
             color: None,
             background_color: None,

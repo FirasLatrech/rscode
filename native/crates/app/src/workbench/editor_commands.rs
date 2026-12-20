@@ -27,10 +27,10 @@ const EDITOR_COMMANDS: [(&str, EditorCommand); 33] = [
     ("cursorLeftSelect", |editor| { editor.move_horizontally(false, true); None }),
     ("cursorRight", |editor| { editor.move_horizontally(true, false); None }),
     ("cursorRightSelect", |editor| { editor.move_horizontally(true, true); None }),
-    ("cursorUp", |editor| { editor.move_vertically(false, false); None }),
-    ("cursorUpSelect", |editor| { editor.move_vertically(false, true); None }),
-    ("cursorDown", |editor| { editor.move_vertically(true, false); None }),
-    ("cursorDownSelect", |editor| { editor.move_vertically(true, true); None }),
+    ("cursorUp", |editor| { editor.move_vertically(false, false, 1); None }),
+    ("cursorUpSelect", |editor| { editor.move_vertically(false, true, 1); None }),
+    ("cursorDown", |editor| { editor.move_vertically(true, false, 1); None }),
+    ("cursorDownSelect", |editor| { editor.move_vertically(true, true, 1); None }),
     ("cursorHome", |editor| { editor.move_to_line_edge(false, false); None }),
     ("cursorHomeSelect", |editor| { editor.move_to_line_edge(false, true); None }),
     ("cursorEnd", |editor| { editor.move_to_line_edge(true, false); None }),
@@ -102,6 +102,32 @@ impl Workbench {
             workbench.run_with_auto_closing(OpenEditor::delete_left, cx)
         });
         self.register_word_commands();
+        // coreCommands.ts `CursorLineStart`/`CursorLineEnd` (macOS Ctrl+A/Ctrl+E) and their `Select` forms.
+        let line_edges = [("cursorLineStart", false, false), ("cursorLineStartSelect", false, true), ("cursorLineEnd", true, false), ("cursorLineEndSelect", true, true)];
+        for (id, end, select) in line_edges {
+            self.commands.register(id, move |workbench, _, _, cx| workbench.run_on_active_editor(|editor| { editor.move_to_model_line_edge(end, select); None }, cx));
+        }
+        // coreCommands.ts `ScrollLineUp`/`ScrollLineDown` (Ctrl+Up/Down) and `ScrollPageUp`/`ScrollPageDown`
+        // (Alt+PageUp/PageDown): `EditorScroll` by wrapped lines or pages, the cursors where they are (`revealCursor`
+        // false), smoothly with `editor.smoothScrolling`.
+        let scrolls = [("scrollLineUp", -1., false), ("scrollLineDown", 1., false), ("scrollPageUp", -1., true), ("scrollPageDown", 1., true)];
+        for (id, sign, page) in scrolls {
+            self.commands.register(id, move |workbench, _, _, cx| {
+                if workbench.editors.active().is_none() {
+                    return Outcome::done();
+                }
+                let viewport = workbench.editors.viewport;
+                let lines = if page { viewport.page_size() as f32 } else { 1. };
+                let delta = sign * lines * viewport.line_height;
+                if workbench.scroll_smoothly(cx, |editor, viewport| {
+                    editor.set_scroll(editor.scroll.top + delta, editor.scroll.left, viewport);
+                }) {
+                    workbench.editor_scrolled(cx);
+                }
+                cx.notify();
+                Outcome::done()
+            });
+        }
         for (id, command) in INDENTING_EDITOR_COMMANDS {
             self.commands.register(id, move |workbench, _, _, cx| {
                 if workbench.edit_blocked(false, cx) {
@@ -137,19 +163,23 @@ impl Workbench {
                     }),
             });
         }
-        self.commands.register("type", |workbench, args, window, cx| {
-            let Some(text) = args.first().and_then(|args| args["text"].as_str()).map(str::to_owned) else { return Outcome::done() };
-            if !workbench.editor_focus.is_focused(window) || workbench.edit_blocked(true, cx) {
-                return Outcome::done();
-            }
-            workbench.suggest_will_type(&text, window, cx);
-            let overtype = workbench.overtype;
-            let outcome = workbench.run_indenting(|editor, auto| editor.type_keyboard(&text, auto, overtype), cx);
-            workbench.suggest_typed(cx);
-            workbench.parameter_hints_typed(&text, cx);
-            workbench.format_on_type(&text, cx);
-            outcome
-        });
+        // coreCommands.ts `registerOverwritableCommand`: an extension that registers `type`, as VSCodeVim does, types
+        // through `default:type`.
+        for id in ["type", "default:type"] {
+            self.commands.register(id, |workbench, args, window, cx| {
+                let Some(text) = args.first().and_then(|args| args["text"].as_str()).map(str::to_owned) else { return Outcome::done() };
+                if !workbench.editor_focus.is_focused(window) || workbench.edit_blocked(true, cx) {
+                    return Outcome::done();
+                }
+                workbench.suggest_will_type(&text, window, cx);
+                let overtype = workbench.overtype;
+                let outcome = workbench.run_indenting(|editor, auto| editor.type_keyboard(&text, auto, overtype), cx);
+                workbench.suggest_typed(cx);
+                workbench.parameter_hints_typed(&text, cx);
+                workbench.format_on_type(&text, cx);
+                outcome
+            });
+        }
         for &id in commands::IDS {
             // multicursor.ts FocusNextCursor/FocusPreviousCursor do nothing in a read-only editor.
             let writes = matches!(id, "editor.action.focusNextCursor" | "editor.action.focusPreviousCursor");
@@ -213,7 +243,7 @@ impl Workbench {
             if let Some(editor) = workbench.editors.active_mut() {
                 editor.set_selection_anchor();
                 let position = editor.selection().head;
-                workbench.aria_alert(&format!("Anchor set at {}:{}", position.line + 1, position.column + 1));
+                workbench.aria_alert(&crate::nls::localize_args("vs/editor/contrib/anchorSelect/browser/anchorSelect#anchorSet", "Anchor set at {0}:{1}", &[&(position.line + 1).to_string(), &(position.column + 1).to_string()]));
                 cx.notify();
             }
             Outcome::done()
@@ -649,7 +679,7 @@ impl Workbench {
         let moved = self.editors.active().is_some_and(|editor| editor.selections != selections_before);
         self.marked_text = None;
         let source = change.as_ref().map_or("keyboard", |change| edit_source(&change.reason));
-        self.model_content_changed(change, Cursor { moved, source, reveal: Reveal::All }, cx);
+        self.editor_content_changed(change, Cursor { moved, source, reveal: Reveal::All }, cx);
         Outcome::Ready(Ok(Value::Null))
     }
 

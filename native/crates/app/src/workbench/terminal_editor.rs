@@ -6,6 +6,7 @@ use gpui::{Context, Div, Rgba, Window, div, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::lifecycle::ShutdownReason;
 use super::terminal_view::TerminalLocation;
 use super::webview_panels::SIDE_GROUP;
 use crate::commands::Outcome;
@@ -28,6 +29,8 @@ pub(super) enum EditorTarget {
     Side,
     /// `AUX_WINDOW_GROUP`: the group of a new editor window.
     NewWindow,
+    /// `AUX_WINDOW_GROUP` with `auxiliary: { compact: true }`: `newInNewWindow`'s window, which shows no tabs.
+    NewCompactWindow,
 }
 
 pub(super) fn terminal_editor_id(editor: &OpenEditor) -> Option<u32> {
@@ -44,6 +47,22 @@ fn instance_id(path: &Path) -> Option<u32> {
 }
 
 impl Workbench {
+    /// A change terminal `id` alone shows (its output, scrollback, selection, cursor): the view that drew the
+    /// Terminal view draws again, the other parts keep their frame. Every part draws again for a terminal in an
+    /// editor (its tab and the window title follow its title), while an editor window is open (it draws from the
+    /// Workbench) or before the Terminal view drew.
+    pub(super) fn notify_terminal_parts(&mut self, id: u32, cx: &mut Context<Self>) {
+        let in_editor = self.editors.all_tabs().any(|editor| editor.document().scheme == TERMINAL_EDITOR_SCHEME && instance_id(&editor.document().path) == Some(id));
+        let windows = self.auxiliary_windows.part_ids().next().is_some();
+        match self.terminal_view.drawn_in().filter(|_| !in_editor && !windows) {
+            Some(view) => {
+                self.redraw_root(cx);
+                gpui::App::notify(cx, view);
+            }
+            None => cx.notify(),
+        }
+    }
+
     /// terminalUri.ts `getTerminalUri` as terminalInstance.ts calls it, before the instance has a title: no fragment.
     fn terminal_editor_path(&self, id: u32) -> PathBuf {
         PathBuf::from(format!("/{}/{id}", self.workspace_id()))
@@ -69,6 +88,12 @@ impl Workbench {
         });
         self.commands.register("workbench.action.createTerminalEditorSide", |workbench, _, window, cx| {
             workbench.create_terminal_editor(None, EditorTarget::Side, window, cx);
+            Outcome::done()
+        });
+        // terminalActions.ts `TerminalCommandId.NewInNewWindow`: `createTerminal` with `AUX_WINDOW_GROUP` and
+        // `auxiliary: { compact: true }`.
+        self.commands.register("workbench.action.terminal.newInNewWindow", |workbench, _, window, cx| {
+            workbench.create_terminal_editor(None, EditorTarget::NewCompactWindow, window, cx);
             Outcome::done()
         });
         self.commands.register("workbench.action.terminal.moveToEditor", |workbench, _, window, cx| {
@@ -140,6 +165,7 @@ impl Workbench {
                 }
             }
             EditorTarget::NewWindow => self.open_empty_editor_window(window, cx),
+            EditorTarget::NewCompactWindow => self.open_compact_editor_window(window, cx),
         }
         self.terminal_view.editor_instances.push(id);
         let document = TextDocument::from_text(TERMINAL_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
@@ -149,6 +175,56 @@ impl Workbench {
         window.focus(&self.terminal_view.focus, cx);
         self.sync_terminals_to_host();
         cx.notify();
+    }
+
+    /// terminalEditorService.ts `revealActiveEditor`: `id`'s editor shows in the group that holds it (editorGroupFinder.ts:
+    /// the input has `ForceReveal`). That group becomes the active one and the terminal takes the focus, unless
+    /// `preserve_focus` (`EditorActivation.PRESERVE`).
+    pub(super) fn reveal_terminal_editor(&mut self, id: u32, preserve_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let groups = self.editors.group_ids_mru();
+        let Some((group, index)) = groups.iter().find_map(|&group| {
+            let index = self.editors.group_tabs(group).0.iter().position(|editor| terminal_editor_id(editor) == Some(id))?;
+            Some((group, index))
+        }) else { return };
+
+        // terminalService.ts `activeInstance`: a focused terminal takes precedence. Remember it before
+        // editors_changed selects the newly active tab. All terminals share one GPUI focus handle.
+        let focused = self.terminal_view.active_instance_id().filter(|_| preserve_focus && self.terminal_has_focus(window, cx));
+        if preserve_focus {
+            self.with_group(group, |workbench| workbench.editors.activate(index));
+        } else {
+            self.activate_group(group);
+            self.editors.activate(index);
+        }
+        // A tab covered by this reveal can no longer receive input.
+        let visible = focused.filter(|&previous| {
+            if self.terminal_view.group_active_instance_id() == Some(previous) {
+                self.terminal_view_visible()
+            } else {
+                groups.iter().any(|&group| self.editors.group_active_tab(group).and_then(terminal_editor_id) == Some(previous))
+            }
+        });
+        // Temporarily activating another terminal would cancel the focused pane's input method composition.
+        self.editors_changed_with_terminal(Some(visible.unwrap_or(id)), cx);
+        self.terminal_view.last_active_editor = Some(id);
+        if !preserve_focus {
+            if let Some(target) = self.group_window(group).filter(|target| *target != window.window_handle()) {
+                let focus = self.terminal_view.focus.clone();
+                cx.defer(move |cx| {
+                    let _ = target.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        window.focus(&focus, cx);
+                    });
+                });
+            } else {
+                // A host request runs in the main window even when an auxiliary window is frontmost.
+                if self.auxiliary_windows.active() != self.auxiliary_part_of_window(window) {
+                    window.activate_window();
+                }
+                window.focus(&self.terminal_view.focus, cx);
+            }
+        }
+        self.sync_terminals_to_host();
     }
 
     /// Closes every editor of `id`'s terminal, as `detachInstance` and the instance's disposal do.
@@ -166,12 +242,13 @@ impl Workbench {
 
     /// After a change of the editors: the active terminal editor's instance is the active one
     /// (`onDidActiveEditorChange`), and the terminal of a closed terminal editor is killed (`TerminalEditorInput.dispose`).
-    pub(super) fn sync_terminal_editors(&mut self, cx: &mut Context<Self>) {
-        match self.active_terminal_editor() {
+    pub(super) fn sync_terminal_editors(&mut self, terminal: Option<u32>, cx: &mut Context<Self>) {
+        match terminal.or_else(|| self.active_terminal_editor()) {
             Some(id) => self.terminal_view.set_active(id),
-            None => self.terminal_view.active_editor = None,
+            None => self.terminal_view.clear_active_editor(),
         }
         let open: Vec<u32> = self.editors.all_tabs().filter_map(terminal_editor_id).collect();
+        self.terminal_view.last_active_editor = self.terminal_view.last_active_editor.filter(|id| open.contains(id));
         self.host.terminal_tabs = open.iter().map(|id| (self.terminal_editor_path(*id), self.terminal_editor_name(&self.terminal_editor_path(*id)))).collect();
         let closed: Vec<u32> = self.terminal_view.editor_instances.iter().copied().filter(|id| !open.contains(id)).collect();
         let Some(main_window) = self.auxiliary_windows.main_window.filter(|_| !closed.is_empty()) else { return };
@@ -203,7 +280,7 @@ impl Workbench {
         self.active_terminal_editor()?;
         let foreground = self.color("icon.foreground");
         let new = self.search_action("add", "workbench.action.createTerminalEditorSameGroup", true, cx);
-        let chevron = self.terminal_profile_chevron(foreground, vec![json!({ "location": { "viewColumn": -1 } })], cx);
+        let chevron = self.terminal_profile_chevron(foreground, true, cx);
         // dropdownWithPrimaryActionViewItem.ts: Right and Left move between the primary action and its dropdown.
         let (new, chevron) = (self.title_action(bar, "terminal-new", new, cx), self.title_action(bar, "terminal-profile", chevron, cx));
         // The fixed width of terminal_view.rs's panel title pair: taffy sizes a row with a negative-margin child to 0.
@@ -214,8 +291,12 @@ impl Workbench {
     pub(super) fn terminal_editor_body(&self, editor: &OpenEditor, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let id = terminal_editor_id(editor).expect("a terminal editor's resource names its instance");
         // `TerminalEditor.focus`: the editor's focus is its terminal's.
-        if self.editor_focus.is_focused(window) {
-            cx.defer_in(window, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx));
+        if !self.editor_groups.drawing_inactive && self.editor_focus.is_focused(window) {
+            cx.defer_in(window, move |workbench, window, cx| {
+                if workbench.editor_focus.is_focused(window) && workbench.active_terminal_editor() == Some(id) {
+                    window.focus(&workbench.terminal_view.focus, cx);
+                }
+            });
         }
         let view = &self.terminal_view;
         let background = self.theme.color("terminal.background").unwrap_or(self.color("editor.background"));
@@ -255,9 +336,18 @@ impl Workbench {
         Some(json!({ "id": TERMINAL_EDITOR_INPUT, "value": value.to_string() }))
     }
 
-    /// terminalService.ts `_onWillShutdown` on quit, with localTerminalBackend.ts `persistTerminalState` and
-    /// ptyService.ts `serializeTerminalState`: each persistent terminal with its buffer replay, and the panel's groups
-    /// (`_saveState`, which upstream stores on each change; nothing changes them between the last change and quit).
+    /// terminalService.ts `_onBeforeShutdownAsync`: a window shutdown for `reason`, with `window_count` windows open
+    /// before it, stores the terminals when `_shouldReviveProcesses` says so. Quit stores them in the app's quit.
+    /// shortcut: a reload stores them too, where upstream's pty host keeps the processes for the window to reattach;
+    /// upgrade when the port has a pty owner that outlives the window.
+    pub(super) fn persist_terminal_state_on_shutdown(&self, reason: ShutdownReason, window_count: usize) {
+        let enabled = self.setting("terminal.integrated.enablePersistentSessions") != false;
+        if (enabled && reason == ShutdownReason::Reload) || should_revive_processes(enabled, &self.setting("terminal.integrated.persistentSessionReviveProcess"), reason, window_count, cfg!(target_os = "macos")) {
+            self.store_terminal_state();
+        }
+    }
+
+    /// terminalService.ts `_onWillShutdown` on quit: stores the terminals unless the settings keep none.
     pub(super) fn persist_terminal_state(&self) {
         if self.setting("terminal.integrated.enablePersistentSessions") == false || self.setting("terminal.integrated.persistentSessionReviveProcess") == "never" {
             let mut storage = self.workspace_storage.lock().unwrap();
@@ -265,6 +355,13 @@ impl Workbench {
             storage.delete(LAYOUT_INFO_KEY);
             return;
         }
+        self.store_terminal_state();
+    }
+
+    /// localTerminalBackend.ts `persistTerminalState` and ptyService.ts `serializeTerminalState`: each persistent
+    /// terminal with its buffer replay, and the panel's groups (`_saveState`, which upstream stores on each change;
+    /// nothing changes them between the last change and the shutdown).
+    fn store_terminal_state(&self) {
         let scrollback = self.setting("terminal.integrated.persistentSessionScrollback").as_u64().unwrap_or(100) as usize;
         let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64);
         let view = &self.terminal_view;
@@ -328,7 +425,7 @@ impl Workbench {
         };
         let size = (replay["cols"].as_u64().unwrap_or(80) as u16, replay["rows"].as_u64().unwrap_or(30) as u16);
         // `initialText` goes out with `writeln`.
-        let initial_text = format!("{}{}\r\n", replay["data"].as_str().unwrap_or_default(), format_loud_message_for_terminal("History restored"));
+        let initial_text = format!("{}{}\r\n", replay["data"].as_str().unwrap_or_default(), format_loud_message_for_terminal(&crate::nls::localize_key(Some("vs/platform/terminal/node/ptyService#terminal-history-restored"), "History restored")));
         Some(TerminalRevive { id: self.terminal_view.reserve_id(), launch, size, initial_text })
     }
 
@@ -422,6 +519,20 @@ pub(super) struct TerminalRevive {
 
 fn title_source(instance: &TerminalInstance) -> u8 {
     if instance.user_title.is_some() || instance.launch.name.is_some() { TITLE_SOURCE_API } else { TITLE_SOURCE_PROCESS }
+}
+
+/// terminalService.ts `_shouldReviveProcesses`: `onExit` revives on quit, on a workspace load and, on Windows and
+/// Linux, on the close of the last window, which quits the app there; `onExitAndWindowClose` on every shutdown but a
+/// reload.
+pub(super) fn should_revive_processes(enabled: bool, revive_process: &Value, reason: ShutdownReason, window_count: usize, is_mac: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    match revive_process.as_str() {
+        Some("onExit") => (reason == ShutdownReason::Close && window_count == 1 && !is_mac) || matches!(reason, ShutdownReason::Load | ShutdownReason::Quit),
+        Some("onExitAndWindowClose") => reason != ShutdownReason::Reload,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

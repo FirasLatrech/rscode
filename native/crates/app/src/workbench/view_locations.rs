@@ -2,10 +2,14 @@
 //! moved it to, with the containers generated for views moved to a new entry (`workbench.views.service.<location>.<uuid>`),
 //! and layoutActions.ts Move View, Move Focused View and Reset Focused View Location.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{ClickEvent, Context, Div, InteractiveElement, ParentElement, PromptLevel, Stateful, StatefulInteractiveElement, Styled, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::keyboard::ViewWhenContext;
 use super::hover::HoverOptions;
 use super::layout::Part;
 use super::search_view::SideBarView;
@@ -18,6 +22,14 @@ use crate::quick_input::{Entry, Item, Kind, QuickInput};
 
 #[cfg(test)]
 mod tests;
+
+/// The stored `views.customizations` text and what it parses to.
+pub(super) type CustomizationsCache = RefCell<Option<(Option<String>, Rc<Value>)>>;
+// How often the movable view list was built (tests): the cache must keep this at one build per input.
+#[cfg(test)]
+thread_local! {
+    static MOVABLE_VIEWS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// viewDescriptorService.ts `VIEWS_CUSTOMIZATIONS`, in profile storage.
 pub(super) const VIEWS_CUSTOMIZATIONS_KEY: &str = "views.customizations";
@@ -82,14 +94,27 @@ enum Destination {
 
 impl Workbench {
     /// `views.customizations` with its three maps, as `getStoredViewCustomizationsValue` parses it.
-    pub(super) fn view_customizations(&self) -> Value {
-        let stored: Option<Value> = self.profile_storage.lock().unwrap().get(VIEWS_CUSTOMIZATIONS_KEY).and_then(|stored| serde_json::from_str(stored).ok());
-        let mut customizations = stored.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    // Parsed once per stored value: `key_context` asks for every movable view's container.
+    pub(super) fn view_customizations(&self) -> Rc<Value> {
+        let storage = self.profile_storage.lock().unwrap();
+        let stored = storage.get(VIEWS_CUSTOMIZATIONS_KEY);
+        let mut cache = self.view_customizations_cache.borrow_mut();
+        if let Some((text, customizations)) = cache.as_ref()
+            && text.as_deref() == stored
+        {
+            return customizations.clone();
+        }
+        let stored = stored.map(str::to_owned);
+        drop(storage);
+        let parsed: Option<Value> = stored.as_deref().and_then(|stored| serde_json::from_str(stored).ok());
+        let mut customizations = parsed.filter(Value::is_object).unwrap_or_else(|| json!({}));
         for key in ["viewContainerLocations", "viewLocations", "viewContainerBadgeEnablementStates"] {
             if !customizations[key].is_object() {
                 customizations[key] = json!({});
             }
         }
+        let customizations = Rc::new(customizations);
+        *cache = Some((stored, customizations.clone()));
         customizations
     }
 
@@ -99,8 +124,25 @@ impl Workbench {
 
     /// The views with `canMoveView`, in their containers' order: the side bar's, the panel's, then the extensions'
     /// tree views.
-    pub(super) fn movable_views(&self) -> Vec<MovableView> {
-        let view = |id, name, default_container, icon| MovableView { id, name, default_container, icon };
+    pub(super) fn movable_views(&self) -> Rc<[MovableView]> {
+        if let Some(views) = self.movable_views_cache.borrow().as_ref() {
+            return views.clone();
+        }
+        let views: Rc<[MovableView]> = self.build_movable_views().into();
+        *self.movable_views_cache.borrow_mut() = Some(views.clone());
+        views
+    }
+
+    /// Where `movable_views` counts its builds in tests, so a test can tell a rebuild from a cached list.
+    #[cfg(test)]
+    pub(super) fn movable_views_builds(&self) -> usize {
+        MOVABLE_VIEWS_BUILDS.with(|builds| builds.get())
+    }
+
+    fn build_movable_views(&self) -> Vec<MovableView> {
+        #[cfg(test)]
+        MOVABLE_VIEWS_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let view = |id, name, default_container, icon| MovableView { id, name: super::activity_bar_menu::composite_label(id, name), default_container, icon };
         let mut views = vec![
             view(OPEN_EDITORS_VIEW, "Open Editors", EXPLORER_CONTAINER, "book"),
             view(EMPTY_VIEW, "No Folder Opened", EXPLORER_CONTAINER, "files"),
@@ -121,7 +163,7 @@ impl Workbench {
         views.extend(self.panel.views.iter().map(|panel_view| view(panel_view.view_id, panel_view.title, panel_view.id, panel_view_icon(panel_view.id))));
         for tree_view in &self.tree_views.views {
             let Some((container, icon)) = self.tree_view_default_container(&tree_view.container) else { continue };
-            views.push(view(tree_view.id, static_id(&tree_view.name), container, icon));
+            views.push(MovableView { id: tree_view.id, name: static_id(&tree_view.name), default_container: container, icon });
         }
         views
     }
@@ -138,7 +180,7 @@ impl Workbench {
             key => self.tree_views.containers.iter().find(|container| container.key == key).map(|container| {
                 let icon = match &container.icon {
                     super::view_containers::ContainerIcon::Codicon(name) => static_id(name),
-                    super::view_containers::ContainerIcon::File(_) => "window",
+                    super::view_containers::ContainerIcon::File(_) | super::view_containers::ContainerIcon::Raster(..) => "window",
                 };
                 (container.id, icon)
             }),
@@ -151,7 +193,7 @@ impl Workbench {
     }
 
     pub(super) fn movable_view(&self, id: &str) -> Option<MovableView> {
-        self.movable_views().into_iter().find(|view| view.id == id)
+        self.movable_views().iter().find(|view| view.id == id).copied()
     }
 
     /// viewPane.ts `getIcon`: the view's `containerIcon`, else views.ts `defaultViewIcon`.
@@ -239,12 +281,13 @@ impl Workbench {
     // Upstream sorts a container's views by descriptor `order` (none last); the movable views' order matches it for
     // the Explorer's views moved beside a panel view (move-view.json), not in general (port/notes.md).
     pub(super) fn views_in(&self, container: &str) -> Vec<MovableView> {
-        self.movable_views().into_iter().filter(|view| self.view_container(view) == container).collect()
+        self.movable_views().iter().filter(|view| self.view_container(view) == container).copied().collect()
     }
 
     /// `hideIfEmpty`: the Explorer, Search and Source Control leave the activity bar while none of their views shows.
     pub(super) fn container_hidden_if_empty(&self, container: &str) -> bool {
-        [EXPLORER_CONTAINER, SEARCH_CONTAINER, SCM_CONTAINER].contains(&container) && !self.views_in(container).iter().any(|view| self.movable_view_shown(view))
+        let when_context = self.view_when_context();
+        [EXPLORER_CONTAINER, SEARCH_CONTAINER, SCM_CONTAINER].contains(&container) && !self.views_in(container).iter().any(|view| self.movable_view_shown(view, &when_context))
     }
 
     /// The containers in `part` that hold a view and draw as the views moved into them: the generated ones and the
@@ -268,7 +311,7 @@ impl Workbench {
         if from == container {
             return;
         }
-        let mut customizations = self.view_customizations();
+        let mut customizations = Rc::unwrap_or_clone(self.view_customizations());
         let locations = customizations["viewLocations"].as_object_mut().expect("normalized above");
         match container == view.default_container {
             true => drop(locations.remove(view.id)),
@@ -301,7 +344,7 @@ impl Workbench {
     /// `moveViewToLocation`: a new generated container in the part, the view moved into it.
     pub(super) fn move_view_to_location(&mut self, view: &str, part: Part, cx: &mut Context<Self>) -> &'static str {
         let id = static_id(&format!("{GENERATED_PREFIX}.{}.{}", location_name(part), crate::debug::generate_uuid()));
-        let mut customizations = self.view_customizations();
+        let mut customizations = Rc::unwrap_or_clone(self.view_customizations());
         customizations["viewContainerLocations"][id] = json!(location_code(part));
         self.save_view_customizations(&customizations);
         self.move_view_to_container(view, id, cx);
@@ -391,7 +434,7 @@ impl Workbench {
         true
     }
 
-    fn open_view_container_of(&mut self, container: &'static str, view: &str, cx: &mut Context<Self>) {
+    pub(super) fn open_view_container_of(&mut self, container: &'static str, view: &str, cx: &mut Context<Self>) {
         match self.container_location(container) {
             Part::SideBar => {
                 self.side_bar_view = side_bar_view_of(container);
@@ -416,7 +459,7 @@ impl Workbench {
             let view = self.generated_container_view(id).expect("a container with a view");
             let active = self.side_bar_view == SideBarView::Generated(id) && self.is_part_visible(Part::SideBar);
             let icon = if active { self.active_view_icon(view.icon) } else { self.inactive_view_icon(view.icon, self.activity_item_foreground("activity", id, window, cx)) };
-            items.push((id, self.activity_composite_item(self.action_bar_item("activity", id, icon.id(id), cx), "activity", id, view.name, self.codicon_svg(view.icon), active, cx).relative().cursor_pointer().child(self.action_hover(view.name, id, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| workbench.generated_activity_item_clicked(active, id, event, cx)))));
+            items.push((id, self.activity_composite_item(self.action_bar_item("activity", id, icon.id(id), cx), "activity", id, view.name, self.container_drag_icon(view.icon), active, cx).relative().cursor_pointer().child(self.action_hover(view.name, id, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| workbench.generated_activity_item_clicked(active, id, event, cx)))));
         }
         items
     }
@@ -470,10 +513,11 @@ impl Workbench {
         let mut panes = Vec::new();
         if let Some(container) = self.side_bar_container() {
             let draws_moved_views = matches!(pane_container(container), PaneContainer::Generated(_));
-            for view in self.views_in(container) {
-                if view.default_container != container || draws_moved_views {
-                    panes.push(self.movable_view_pane(view.id, window, cx));
-                }
+            let mut views = self.views_in(container);
+            let when_context = self.view_when_context();
+            views.retain(|view| (view.default_container != container || draws_moved_views) && self.movable_view_shown(view, &when_context));
+            for view in views {
+                panes.push(self.movable_view_pane(view.id, window, cx));
             }
         }
         *self.moved_view_panes.borrow_mut() = panes;
@@ -537,7 +581,7 @@ impl Workbench {
         });
         self.commands.register("workbench.action.resetFocusedViewLocation", |workbench, _, window, cx| {
             let Some(view) = workbench.focused_movable_view(window).and_then(|id| workbench.movable_view(id)) else {
-                drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, "There is no view currently focused.", None, &["OK"], None, cx));
+                drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, &crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#resetFocusedView.error.noFocusedView"), "There is no view currently focused."), None, &[&crate::menus::mnemonic_menu_label(&crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#okButton"), "&&OK"))], None, cx));
                 return Outcome::done();
             };
             if workbench.view_container(&view) != view.default_container {
@@ -566,13 +610,13 @@ impl Workbench {
             return container.title.clone();
         }
         match id {
-            EXPLORER_CONTAINER => "Explorer".into(),
-            SEARCH_CONTAINER => "Search".into(),
-            SCM_CONTAINER => "Source Control".into(),
-            DEBUG_CONTAINER => "Run and Debug".into(),
-            TESTING_CONTAINER => "Testing".into(),
+            EXPLORER_CONTAINER => crate::nls::localize_in(id, "Explorer").into_owned(),
+            SEARCH_CONTAINER => crate::nls::localize_in(id, "Search").into_owned(),
+            SCM_CONTAINER => crate::nls::localize_in(id, "Source Control").into_owned(),
+            DEBUG_CONTAINER => crate::nls::localize_in(id, "Run and Debug").into_owned(),
+            TESTING_CONTAINER => crate::nls::localize_in(id, "Testing").into_owned(),
             _ if is_generated_container(id) => self.generated_container_view(id).map_or_else(String::new, |view| view.name.into()),
-            _ => self.panel.views.iter().find(|view| view.id == id).map_or_else(String::new, |view| view.title.into()),
+            _ => self.panel.views.iter().find(|view| view.id == id).map_or_else(String::new, |view| crate::nls::localize_in(id, view.title).into_owned()),
         }
     }
 
@@ -594,24 +638,25 @@ impl Workbench {
     fn pick_view_to_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut entries = Vec::new();
         let mut views = Vec::new();
+        let when_context = self.view_when_context();
         for (part, container, title) in self.containers_by_location() {
-            let shown: Vec<MovableView> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view)).collect();
+            let shown: Vec<MovableView> = self.views_in(container).into_iter().filter(|view| self.movable_view_shown(view, &when_context)).collect();
             if shown.is_empty() {
                 continue;
             }
             let location = match part {
-                Part::SideBar => "Side Bar",
-                Part::Panel => "Panel",
-                _ => "Secondary Side Bar",
+                Part::SideBar => crate::nls::localize_args("vs/workbench/browser/actions/layoutActions#sidebarContainer", "Side Bar / {0}", &[&title]),
+                Part::Panel => crate::nls::localize_args("vs/workbench/browser/actions/layoutActions#panelContainer", "Panel / {0}", &[&title]),
+                _ => crate::nls::localize_args("vs/workbench/browser/actions/layoutActions#secondarySideBarContainer", "Secondary Side Bar / {0}", &[&title]),
             };
-            entries.push(Entry::Separator(Some(format!("{location} / {title}"))));
+            entries.push(Entry::Separator(Some(location)));
             for view in shown {
                 entries.push(Entry::Item(Item { handle: views.len() as i64, label: view.name.into(), ..Item::default() }));
                 views.push(view.id);
             }
         }
         let mut input = QuickInput::new(0, Kind::QuickPick);
-        input.placeholder = Some("Select a View to Move".into());
+        input.placeholder = Some(crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.selectView"), "Select a View to Move").into_owned());
         input.set_items(entries);
         let picked = self.choose(input, window, cx);
         cx.spawn_in(window, async move |workbench, cx| {
@@ -622,8 +667,8 @@ impl Workbench {
         .detach();
     }
 
-    /// `visibleViewDescriptors`: a panel view whose `when` does not hold (Test Results without results) is left out.
-    pub(super) fn movable_view_shown(&self, view: &MovableView) -> bool {
+    /// `visibleViewDescriptors`: a panel view whose `when` does not hold (Test Results without results) is left out. `when_context` is `view_when_context`, built once by the caller for all its views.
+    pub(super) fn movable_view_shown(&self, view: &MovableView, when_context: &ViewWhenContext) -> bool {
         let has_folder = self.folder.as_ref().is_some_and(|tree| !tree.workspace.folders.is_empty());
         // viewContainerModel.ts: a view's hidden state is in the state of the container it is in now.
         let container = pane_container(self.view_container(view)).key();
@@ -636,7 +681,7 @@ impl Workbench {
             VARIABLES_VIEW | WATCH_VIEW | CALL_STACK_VIEW | LOADED_SCRIPTS_VIEW | BREAKPOINTS_VIEW | NOTEBOOK_VARIABLES_VIEW => self.debug_views().iter().any(|(id, _)| *id == view.id),
             id => match (self.panel.views.iter().find(|panel_view| panel_view.view_id == id), self.tree_views.views.iter().find(|tree_view| tree_view.id == id)) {
                 (Some(panel_view), _) => (panel_view.visible)(self),
-                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)) && !self.view_hidden(container, id),
+                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(when_context)) && !self.view_hidden(container, id),
                 (None, None) => true,
             },
         }
@@ -645,11 +690,11 @@ impl Workbench {
     /// MoveFocusedViewAction: new entries in the locations the view is not alone in, then the other containers.
     fn move_focused_view(&mut self, view: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = view else {
-            drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, "There is no view currently focused.", None, &["OK"], None, cx));
+            drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, &crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.error.noFocusedView"), "There is no view currently focused."), None, &[&crate::menus::mnemonic_menu_label(&crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#okButton"), "&&OK"))], None, cx));
             return;
         };
         let Some(view) = self.movable_view(view) else {
-            drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, "The currently focused view is not movable.", None, &["OK"], None, cx));
+            drop(crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, &crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.error.nonMovableView"), "The currently focused view is not movable."), None, &[&crate::menus::mnemonic_menu_label(&crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#okButton"), "&&OK"))], None, cx));
             return;
         };
         let current = self.view_container(&view);
@@ -663,8 +708,8 @@ impl Workbench {
         }
         let destinations: Vec<Destination> = destinations.into_iter().map(|(_, _, destination)| destination).collect();
         let mut input = QuickInput::new(0, Kind::QuickPick);
-        input.placeholder = Some("Select a Destination for the View".into());
-        input.title = Some(format!("View: Move {}", view.name));
+        input.placeholder = Some(crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.selectDestination"), "Select a Destination for the View").into_owned());
+        input.title = Some(crate::nls::localize_args("vs/workbench/browser/actions/layoutActions#moveFocusedView.title", "View: Move {0}", &[view.name]));
         input.set_items(entries);
         let picked = self.choose(input, window, cx);
         cx.spawn_in(window, async move |workbench, cx| {
@@ -685,18 +730,18 @@ impl Workbench {
     /// The picks of MoveFocusedViewAction with the separator before each: "New Panel Entry" unless the view is alone
     /// in the panel (likewise the side bars), then each location's containers but the view's own. Extensions rejects
     /// added views; Testing and the extensions' containers draw only their own (port/notes.md).
-    fn move_destinations(&self, view: &MovableView, current: &'static str) -> Vec<(Option<&'static str>, String, Destination)> {
+    fn move_destinations(&self, view: &MovableView, current: &'static str) -> Vec<(Option<String>, String, Destination)> {
         let solo = self.views_in(current).len() == 1;
         let current_location = self.container_location(current);
         let mut picks = Vec::new();
-        for (part, label) in [(Part::Panel, "New Panel Entry"), (Part::SideBar, "New Side Bar Entry"), (Part::AuxiliaryBar, "New Secondary Side Bar Entry")] {
+        for (part, label) in [(Part::Panel, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.newContainerInPanel"), "New Panel Entry")), (Part::SideBar, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.newContainerInSidebar"), "New Side Bar Entry")), (Part::AuxiliaryBar, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#moveFocusedView.newContainerInSidePanel"), "New Secondary Side Bar Entry"))] {
             if !(solo && current_location == part) {
-                picks.push((None, label.to_owned(), Destination::NewEntry(part)));
+                picks.push((None, label.into_owned(), Destination::NewEntry(part)));
             }
         }
         let containers = self.containers_by_location();
-        for (part, separator) in [(Part::SideBar, "Side Bar"), (Part::Panel, "Panel"), (Part::AuxiliaryBar, "Secondary Side Bar")] {
-            let mut separator = Some(separator);
+        for (part, separator) in [(Part::SideBar, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#sidebar"), "Side Bar")), (Part::Panel, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#panel"), "Panel")), (Part::AuxiliaryBar, crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#secondarySideBar"), "Secondary Side Bar"))] {
+            let mut separator = Some(separator.into_owned());
             for (_, id, title) in containers.iter().filter(|(location, id, _)| *location == part && *id != current) {
                 let draws_only_own_views = *id == TESTING_CONTAINER || self.tree_views.containers.iter().any(|container| container.id == *id);
                 let accepts = !draws_only_own_views || *id == view.default_container;

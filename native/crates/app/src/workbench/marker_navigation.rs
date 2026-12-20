@@ -13,7 +13,7 @@ use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::commands::Outcome;
 use crate::editor::marker_decorations::validate;
-use crate::editor::{OpenEditor, Position, Selection, TextDocument, VerticalReveal, utf16_column, column_x};
+use crate::editor::{OpenEditor, Position, Selection, TextDocument, VerticalReveal, utf16_column};
 use crate::languages::Languages;
 use crate::markers::{ERROR, INFO, Marker, MarkerService, ReadOptions, WARNING};
 
@@ -362,9 +362,9 @@ impl Workbench {
         let frame = self.color(frame_key);
         // zoneWidget.ts `show`: the arrow is not pretty at column 1 and moves to column 2.
         let anchor = zone.anchor.expect("marker zones follow a line");
-        let line = &editor.document().lines[anchor.line];
-        let arrow_column = anchor.column.max(1).min(line.chars().count().max(1));
-        let arrow_x = content_left + column_x(line, arrow_column, editor.document().indentation.tab_size) * char_width - editor.scroll.left;
+        let line_len = editor.document().lines[anchor.line].chars().count();
+        let arrow_column = anchor.column.max(1).min(line_len.max(1));
+        let arrow_x = content_left + editor.column_x_of(anchor.line, arrow_column) * char_width - editor.scroll.left;
         let arrow = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -386,10 +386,7 @@ impl Workbench {
         .h(px(ARROW_HEIGHT));
         let container_height = zone.height - 2. * ARROW_HEIGHT - 2. * FRAME_WIDTH;
         let file_name = editor.document().path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let detail = match widget.total > 1 {
-            true => format!("{} of {} problems", widget.index, widget.total),
-            false => format!("{} of {} problem", widget.index, widget.total),
-        };
+        let detail = marker_detail(widget.index, widget.total);
         let title = div()
             .ml(px(20.))
             .min_w_0()
@@ -588,16 +585,25 @@ fn message_lines(marker: &Marker) -> usize {
     marker.message.split('\n').count() + if related > 0 { 1 + related } else { 0 }
 }
 
+fn marker_detail(index: usize, total: usize) -> String {
+    let (index, total_text) = (index.to_string(), total.to_string());
+    if total > 1 {
+        crate::nls::localize_args("vs/editor/contrib/gotoError/browser/gotoErrorWidget#problems", "{0} of {1} problems", &[&index, &total_text])
+    } else {
+        crate::nls::localize_args("vs/editor/contrib/gotoError/browser/gotoErrorWidget#change", "{0} of {1} problem", &[&index, &total_text])
+    }
+}
+
 /// `MessageWidget.getAriaLabel`: the marker's line, then its severity, message and start.
 fn marker_aria_label(marker: &Marker, lines: &[String]) -> String {
     let severity = match marker.severity {
-        8 => "Error",
-        4 => "Warning",
-        2 => "Info",
-        1 => "Hint",
-        _ => "",
+        8 => crate::nls::localize_key(Some("vs/editor/contrib/gotoError/browser/gotoErrorWidget#Error"), "Error"),
+        4 => crate::nls::localize_key(Some("vs/editor/contrib/gotoError/browser/gotoErrorWidget#Warning"), "Warning"),
+        2 => crate::nls::localize_key(Some("vs/editor/contrib/gotoError/browser/gotoErrorWidget#Info"), "Info"),
+        1 => crate::nls::localize_key(Some("vs/editor/contrib/gotoError/browser/gotoErrorWidget#Hint"), "Hint"),
+        _ => "".into(),
     };
-    let label = format!("{severity}: {} at {}:{}. ", marker.message, marker.start_line, marker.start_column);
+    let label = crate::nls::localize_args("vs/editor/contrib/gotoError/browser/gotoErrorWidget#marker aria", "{0}: {1} at {2}. ", &[&severity, &marker.message, &format!("{}:{}", marker.start_line, marker.start_column)]);
     match marker.start_line.checked_sub(1).and_then(|line| lines.get(line)) {
         Some(line) => format!("{line}, {label}"),
         None => label,
@@ -628,6 +634,18 @@ mod tests {
     fn document() -> TextDocument {
         let text = vec!["let value = 1;"; 20].join("\n");
         TextDocument::untitled(std::path::Path::new("Untitled-1"), &text, Some("plaintext"), &Languages::new(&[]), &crate::default_settings().lock().unwrap())
+    }
+
+    #[test]
+    fn localized_problem_counts_preserve_diagnostic_text() {
+        let _pack = crate::nls::test_pack::set(json!({"vs/editor/contrib/gotoError/browser/gotoErrorWidget": {
+            "change": "{0} z {1} problemu", "problems": "Z {1} problemów wybrano {0}",
+            "Error": "Błąd", "marker aria": "{2} {0}: {1}"
+        }}));
+        assert_eq!(marker_detail(1, 1), "1 z 1 problemu");
+        assert_eq!(marker_detail(1, 3), "Z 3 problemów wybrano 1");
+        let marker = Marker::new("owner", "file:///a", &json!({"severity": ERROR, "message": "Error", "startLineNumber": 1, "startColumn": 2, "endLineNumber": 1, "endColumn": 3})).unwrap();
+        assert_eq!(marker_aria_label(&marker, &[]), "1:2 Błąd: Error");
     }
 
     #[test]

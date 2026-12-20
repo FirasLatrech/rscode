@@ -35,6 +35,9 @@ const DETAIL_ROW_HEIGHT: f32 = 44.;
 /// quickInputList.ts `QuickInputItemDelegate.getHeight` of a `QuickPickSeparatorElement`.
 const HEADER_HEIGHT: f32 = 30.;
 const RADIUS: f32 = 8.;
+/// Whether `Window::paint_backdrop_blur` blurs: only GPUI's Metal renderer reads what is behind. Elsewhere it paints the
+/// tint alone, and at `frosted_glass_opacity` the text under a widget showed sharp through its own.
+const BLURS_BACKDROP: bool = cfg!(target_os = "macos");
 /// quickInputController.ts, in StorageScope.APPLICATION.
 const VIEWSTATE_STORAGE_KEY: &str = "workbench.quickInput.viewState";
 
@@ -239,13 +242,23 @@ impl Workbench {
                     cx.background_executor().timer(Duration::from_millis(800)).await;
                     let _ = workbench.update(cx, |workbench, cx| {
                         workbench.quick_inputs.busy_shown = true;
-                        cx.notify();
+                        workbench.redraw_quick_input(cx);
                     });
                 });
                 (id, show)
             });
         }
         cx.notify();
+    }
+
+    /// A change only the quick input draws, a hover or the busy bar: the Workbench draws its overlay again alone
+    /// (`redraw_root`), the part views keeping their frames, while no editor window, whose view follows the whole
+    /// Workbench and may show the quick input, is open.
+    fn redraw_quick_input(&self, cx: &mut Context<Self>) {
+        match self.auxiliary_windows.part_ids().next().is_some() {
+            true => cx.notify(),
+            false => self.redraw_root(cx),
+        }
     }
 
     /// The `blur` of the widget: it hides unless it ignores focus out.
@@ -269,7 +282,7 @@ impl Workbench {
     }
 
     /// The context keys of quickInputController.ts and quickInputService.ts.
-    pub(super) fn quick_input_context(&self, window: &Window, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn quick_input_context(&self, window: &Window, context: &mut crate::contextkey::KeyContext) {
         let Some(input) = self.quick_inputs.current() else { return };
         context.insert("inQuickOpen".into(), true.into());
         // `contextKey` of the quick access provider: Quick Open's is `inFilesPicker`.
@@ -282,6 +295,14 @@ impl Workbench {
             && super::quick_access::is_views_picker(&input.input_box.value)
         {
             context.insert("inViewsPicker".into(), true.into());
+        }
+        if let Some(Owner::QuickAccess(_)) = self.quick_inputs.owner(input.id)
+            && super::quick_access::is_editors_picker(&input.input_box.value)
+        {
+            context.insert("inEditorsPicker".into(), true.into());
+        }
+        if let Some(key) = input.context_key {
+            context.insert(key.into(), true.into());
         }
         if !self.quick_inputs.focus.is_focused(window) {
             return;
@@ -309,22 +330,49 @@ impl Workbench {
             ("quickInput.pagePrevious", Focus::PreviousPage),
             ("quickInput.nextSeparator", Focus::NextSeparator),
             ("quickInput.previousSeparator", Focus::PreviousSeparator),
-            // The quick access fallback applies to quick navigation (Ctrl+Tab style pickers), which the port has none of.
-            ("quickInput.nextSeparatorWithQuickAccessFallback", Focus::NextSeparator),
-            ("quickInput.previousSeparatorWithQuickAccessFallback", Focus::PreviousSeparator),
             ("workbench.action.quickOpenSelectNext", Focus::Next),
             ("workbench.action.quickOpenSelectPrevious", Focus::Previous),
-            ("workbench.action.quickOpenNavigateNext", Focus::Next),
-            ("workbench.action.quickOpenNavigatePrevious", Focus::Previous),
-            ("workbench.action.quickOpenNavigateNextInFilePicker", Focus::Next),
-            ("workbench.action.quickOpenNavigatePreviousInFilePicker", Focus::Previous),
-            ("workbench.action.quickOpenNavigateNextInViewPicker", Focus::Next),
-            ("workbench.action.quickOpenNavigatePreviousInViewPicker", Focus::Previous),
         ];
         for (id, focus) in focus_commands {
             self.commands.register(id, move |workbench, _, window, cx| {
                 let page = workbench.quick_input_page_size(window);
                 workbench.with_current_quick_input(window, cx, |input| input.focus(focus, page))
+            });
+        }
+        // quickInputActions.ts `focusHandler(separator, item)`: a picker in quick navigation moves by item.
+        let fallbacks = [("quickInput.nextSeparatorWithQuickAccessFallback", Focus::NextSeparator, Focus::Next), ("quickInput.previousSeparatorWithQuickAccessFallback", Focus::PreviousSeparator, Focus::Previous)];
+        for (id, separator, item) in fallbacks {
+            self.commands.register(id, move |workbench, _, window, cx| {
+                workbench.with_current_quick_input(window, cx, |input| input.focus(if input.quick_navigate.is_empty() { separator } else { item }, 0))
+            });
+        }
+        // quickaccess.ts `getQuickNavigateHandler` and quickAccessActions.ts `BaseQuickAccessNavigateAction`
+        // (`quickInputService.navigate(next, { keybindings })`): the list moves, and the picker turns to quick
+        // navigation with the command's keys, so releasing their modifier opens the item (Ctrl+P P, Ctrl+Tab Tab).
+        let navigate_commands = [
+            ("workbench.action.quickOpenNavigateNext", true),
+            ("workbench.action.quickOpenNavigatePrevious", false),
+            ("workbench.action.quickOpenNavigateNextInFilePicker", true),
+            ("workbench.action.quickOpenNavigatePreviousInFilePicker", false),
+            ("workbench.action.quickOpenNavigateNextInViewPicker", true),
+            ("workbench.action.quickOpenNavigatePreviousInViewPicker", false),
+            ("workbench.action.quickOpenNavigateNextInEditorPicker", true),
+            ("workbench.action.quickOpenNavigatePreviousInEditorPicker", false),
+            ("workbench.action.quickOpenNavigateNextInRecentFilesPicker", true),
+            ("workbench.action.quickOpenNavigatePreviousInRecentFilesPicker", false),
+        ];
+        for (id, next) in navigate_commands {
+            self.commands.register(id, move |workbench, _, window, cx| {
+                let keys = workbench.quick_navigate_keys(id);
+                let held = window.modifiers();
+                workbench.with_current_quick_input(window, cx, |input| {
+                    if input.kind != Kind::QuickPick {
+                        return;
+                    }
+                    input.focus(if next { Focus::Next } else { Focus::Previous }, 0);
+                    input.quick_navigate = keys;
+                    input.held_modifiers = held;
+                })
             });
         }
         self.commands.register("quickInput.accept", |workbench, _, window, cx| workbench.with_current_quick_input(window, cx, |input| input.accept(false)));
@@ -415,6 +463,9 @@ impl Workbench {
             // quickInput.ts `QuickPick.update`: no progress bar with a hidden input and no description; `QuickWidget.update` has none.
             .when(input.kind == Kind::InputBox || input.kind == Kind::QuickPick && (!input.hide_input || input.description.as_ref().is_some_and(|description| !description.is_empty())), |widget| widget.child(self.quick_input_progress(&input)))
             .when(input.kind == Kind::QuickPick, |widget| widget.child(self.quick_input_list(&input, interactive, window, cx)))
+            // quickInput.ts `update`: with the input box hidden the list holds the focus. The widget tracks the handle
+            // the box would, so key and modifier events (a quick navigation's release) still reach the workbench.
+            .when(input.kind == Kind::QuickPick && input.hide_input, |widget| widget.track_focus(&self.quick_inputs.focus))
             // The quick widget's element takes the focus from the widget's own handle, so focus inside it keeps it shown.
             .when(input.kind == Kind::Widget, |widget| widget.track_focus(&self.quick_inputs.focus).children(self.icon_picker_quick_widget(width, window, cx)));
         // quickInput.css: the open and close animations are `.modern-ui.monaco-enable-motion` ones.
@@ -432,7 +483,8 @@ impl Workbench {
     }
 
     /// The `::before` layer of frostedGlass.css: the surface color at `frosted_glass_opacity` over a 12px blur of what
-    /// is behind it, inside a 1px border with `radius` corners. Without glass the solid surface color.
+    /// is behind it, inside a 1px border with `radius` corners. Without glass, or where GPUI cannot blur, the solid
+    /// surface color.
     pub(super) fn frosted_glass(&self, surface: &str, radius: f32) -> impl IntoElement {
         // Inside the 1px border, so the corners follow the padding box.
         self.frosted_glass_fill(surface, radius - 1.)
@@ -441,7 +493,7 @@ impl Workbench {
     /// The frosted glass filling its parent, with `radius` corners.
     pub(super) fn frosted_glass_fill(&self, surface: &str, radius: f32) -> impl IntoElement {
         let mut color = self.color(surface);
-        let glass = self.frosted_glass_enabled();
+        let glass = BLURS_BACKDROP && self.frosted_glass_enabled();
         if glass {
             color.a *= self.frosted_glass_opacity();
         }
@@ -638,8 +690,15 @@ impl Workbench {
             }
             _ => self.icon(&codicon, size, 16., foreground),
         };
+        let tooltip = if handle == -1 {
+            Some(crate::nls::localize_key(Some("vs/platform/quickinput/browser/quickInputController#quickInput.back"), "Back").into_owned())
+        } else {
+            button.tooltip.clone()
+        };
         element
             .id(("quick-input-button", handle as u64))
+            .role(gpui::Role::Button)
+            .when_some(tooltip, |item, text| item.aria_label(text.clone()).relative().child(self.hover_target(("quick-input-button-hover", handle as u64), HoverContent::Text(text), HoverOptions::quick_input())))
             .cursor_pointer()
             .rounded(px(4.))
             .when(toggle == Some(true), |button| {
@@ -696,7 +755,7 @@ impl Workbench {
             .children(inline.into_iter().enumerate().map(|(i, button)| div().ml(px(if i == 0 { 5. } else { 4. })).mt(px(2.)).occlude().child(self.quick_input_button(button, 22., cx))))
             // quickInput.ts `ok: this.ok === 'default' ? this.canSelectMany : this.ok`.
             .when(input.ok.unwrap_or(input.can_select_many), |header| {
-                let label = input.ok_label.clone().unwrap_or_else(|| "OK".into());
+                let label = input.ok_label.clone().unwrap_or_else(|| crate::nls::localize_key(Some("vs/platform/quickinput/browser/quickInputController#ok"), "OK").into_owned());
                 header.child(self.quick_input_action_button("quick-input-ok", label, false).on_click(cx.listener(|workbench, _: &ClickEvent, window, cx| {
                     workbench.with_current_quick_input(window, cx, QuickInput::accept_from_ui);
                 })))
@@ -716,6 +775,8 @@ impl Workbench {
         };
         div()
             .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
             .debug_selector(move || id.into())
             .occlude()
             .cursor_pointer()
@@ -758,7 +819,7 @@ impl Workbench {
                 .bg(self.color("badge.background"))
                 .text_color(self.color("badge.foreground"))
                 .when_some(self.theme.color("contrastBorder"), |badge, border| badge.border_1().border_color(border))
-                .child(format!("{} Selected", input.checked_count()))
+                .child(crate::nls::localize_args("vs/platform/quickinput/browser/quickInputController#quickInput.countSelected", "{0} Selected", &[&input.checked_count().to_string()]))
         });
         div()
             .flex_1()
@@ -959,6 +1020,10 @@ impl Workbench {
                     let toggle = button.toggle;
                     self.icon(button.codicon.as_deref().unwrap_or("blank"), 20., 16., icon_color)
                         .id(("quick-input-item-button", index))
+                        .role(gpui::Role::Button)
+                        .when_some(button.tooltip.clone(), |item, text| {
+                            item.aria_label(text.clone()).relative().child(self.hover_target(format!("quick-input-item-button-{row_index}-{index}"), HoverContent::Text(text), HoverOptions::quick_input()))
+                        })
                         .mr(px(2.))
                         .rounded(px(4.))
                         .hover(|button| button.bg(self.color("toolbar.hoverBackground")))
@@ -985,6 +1050,8 @@ impl Workbench {
         let focus_inside = [input.focused, self.quick_inputs.hovered].into_iter().flatten().any(|other| input.rows.get(other).is_some_and(|other| other.section == row.section));
         let row_element = div()
             .id(("quick-input-row", row_index))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(row.item.aria_label.as_deref().map(str::to_owned).unwrap_or_else(|| quick_pick_aria_label(row)))
             .relative()
             .h(px(item_height(row)))
             // modernUI roundedCorners.css: list rows 4px, over quickInput.css's 3px.
@@ -1003,7 +1070,7 @@ impl Workbench {
                     } else if inputs.hovered == Some(row_index) {
                         inputs.hovered = None;
                     }
-                    cx.notify();
+                    workbench.redraw_quick_input(cx);
                 }))
                 .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| {
                     workbench.with_current_quick_input(window, cx, |input| input.click_row(row_index));
@@ -1023,6 +1090,8 @@ impl Workbench {
         let handle = header.handle;
         div()
             .id(("quick-input-header", row_index))
+            .role(gpui::Role::Label)
+            .aria_label(header.label.clone())
             .h(px(HEADER_HEIGHT))
             .flex()
             .items_center()
@@ -1038,7 +1107,7 @@ impl Workbench {
                 } else if inputs.hovered_header == Some(row_index) {
                     inputs.hovered_header = None;
                 }
-                cx.notify();
+                workbench.redraw_quick_input(cx);
             }))
             .child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(header.label))
             .children(header.description.map(|description| div().ml(px(5.4)).min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(10.8)).child(description)))
@@ -1047,6 +1116,10 @@ impl Workbench {
                 row.children(header.buttons.iter().enumerate().map(|(index, button)| {
                     self.icon(button.codicon.as_deref().unwrap_or("blank"), 20., 16., self.foreground_or("icon.foreground"))
                         .id(("quick-input-header-button", index))
+                        .role(gpui::Role::Button)
+                        .when_some(button.tooltip.clone(), |item, text| {
+                            item.aria_label(text.clone()).relative().child(self.hover_target(format!("quick-input-header-button-{row_index}-{index}"), HoverContent::Text(text), HoverOptions::quick_input()))
+                        })
                         .debug_selector(|| "quick-input-header-button".into())
                         .mr(px(2.))
                         .rounded(px(4.))
@@ -1085,7 +1158,10 @@ impl Workbench {
             line.child(styled)
         };
         while index < chars.len() {
-            if let Some((name, length)) = icon_at(&chars[index..]) {
+            if chars[index] == '\\' && icon_at(&chars[index + 1..]).is_some() {
+                // iconLabels.ts renderLabelWithIcons: show the marker itself.
+                index += 1;
+            } else if let Some((name, length)) = icon_at(&chars[index..]) {
                 line = flush(line, &mut segment, &mut segment_highlights);
                 line = line.child(self.icon(&name, icon_size, icon_size, icon_color));
                 index += length;
@@ -1232,14 +1308,25 @@ fn item_height(row: &Row) -> f32 {
 
 /// `$(name)` or `$(name~spin)` at the start of `chars`: the codicon name and the chars it spans.
 pub(super) fn icon_at(chars: &[char]) -> Option<(String, usize)> {
+    let (name, _, length) = icon_spec_at(chars)?;
+    Some((name, length))
+}
+
+/// `$(name)` or `$(name~modifier)` at the start of `chars`: the codicon name, whether it spins (`~spin`),
+/// and the chars it spans (themables.ts `ThemeIcon`).
+pub(super) fn icon_spec_at(chars: &[char]) -> Option<(String, bool, usize)> {
     if chars.len() < 4 || chars[0] != '$' || chars[1] != '(' {
         return None;
     }
     let close = chars.iter().position(|c| *c == ')')?;
     let inner: String = chars[2..close].iter().collect();
-    let name = inner.split('~').next().unwrap_or_default();
-    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    valid.then(|| (name.to_owned(), close + 1))
+    let (name, modifier) = match inner.split_once('~') {
+        Some((name, modifier)) => (name, Some(modifier)),
+        None => (inner.as_str(), None),
+    };
+    let valid_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let valid_modifier = modifier.is_none_or(|modifier| !modifier.is_empty() && modifier.chars().all(|c| c.is_ascii_alphabetic()));
+    (valid_name && valid_modifier).then(|| (name.to_owned(), modifier == Some("spin"), close + 1))
 }
 
 /// Chromium's `prefers-reduced-transparency: reduce`: the macOS Reduce Transparency setting, read on each call.
@@ -1256,3 +1343,20 @@ fn system_reduces_transparency() -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// quickInputList.ts `saneAriaLabel` and iconLabels.ts `getCodiconAriaLabel`.
+fn quick_pick_aria_label(row: &Row) -> String {
+    static ICON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\$\((.*?)\)").unwrap());
+    let mut label = String::new();
+    for part in [Some(row.item.label.as_str()), row.item.description.as_deref(), row.item.detail.as_deref()].into_iter().flatten() {
+        let text = if part.contains("$(") { ICON.replace_all(part, " $1 ") } else { std::borrow::Cow::Borrowed(part) };
+        let text = text.trim();
+        if !text.is_empty() {
+            if !label.is_empty() {
+                label.push_str(", ");
+            }
+            label.push_str(text);
+        }
+    }
+    label
+}

@@ -221,6 +221,9 @@ fn a_smooth_wheel_over_an_unfocused_snippet_animates_that_snippet(cx: &mut TestA
 #[gpui::test]
 fn the_focused_snippet_cursor_blinks_and_shows_after_a_move(cx: &mut TestAppContext) {
     let (workbench, cx, _) = workbench(cx);
+    // A test window starts inactive, and an inactive window's editor draws no cursor.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let first = workbench.read_with(cx, |workbench, _| workbench.snippet_models()[0].document().path.clone());
     workbench.update_in(cx, |workbench, window, cx| workbench.focus_snippet(first.clone(), window, cx));
     cx.run_until_parked();
@@ -252,6 +255,9 @@ fn the_focused_snippet_cursor_blinks_and_shows_after_a_move(cx: &mut TestAppCont
 #[gpui::test]
 fn an_editor_option_change_shows_the_blinking_cursor(cx: &mut TestAppContext) {
     let (workbench, cx, _) = workbench(cx);
+    // A test window starts inactive, and an inactive window's editor draws no cursor.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let first = workbench.read_with(cx, |workbench, _| workbench.snippet_models()[0].document().path.clone());
     workbench.update_in(cx, |workbench, window, cx| workbench.focus_snippet(first, window, cx));
     cx.run_until_parked();
@@ -278,6 +284,9 @@ fn an_editor_option_change_shows_the_blinking_cursor(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_zoom_or_resize_shows_the_blinking_cursor(cx: &mut TestAppContext) {
     let (workbench, cx, _) = workbench(cx);
+    // A test window starts inactive, and an inactive window's editor draws no cursor.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let first = workbench.read_with(cx, |workbench, _| workbench.snippet_models()[0].document().path.clone());
     workbench.update_in(cx, |workbench, window, cx| workbench.focus_snippet(first, window, cx));
     cx.run_until_parked();
@@ -345,4 +354,26 @@ fn an_h4_is_uppercase(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(|_, _| HeadingPage(workbench, block));
     cx.run_until_parked();
     assert!(cx.debug_bounds("walkthrough-heading TIPS AND TRICKS").is_some());
+}
+
+/// editorWalkThrough.ts: the playground itself is a `WalkThroughInput`, no text editor input. Only its snippets are
+/// documents of the host; its tab is an `UnknownInput` without an editor id (mainThreadEditorTabs.ts `_buildTabObject`).
+#[gpui::test]
+fn the_playground_page_is_no_text_document_for_extensions(cx: &mut TestAppContext) {
+    let (_workbench, _cx, receiver) = workbench(cx);
+    let messages: Vec<HostMessage> = receiver.try_iter().collect();
+    let deltas: Vec<&Value> = messages.iter().filter(|message| message.method == "$acceptDocumentsAndEditorsDelta").map(|message| &message.args[0]).collect();
+    let schemes: Vec<&Value> = deltas.iter().flat_map(|delta| delta["addedDocuments"].as_array().into_iter().flatten()).map(|document| &document["uri"]["scheme"]).collect();
+    assert!(!schemes.is_empty() && schemes.iter().all(|scheme| *scheme == SNIPPET_SCHEME), "{schemes:?}");
+    let tab = messages
+        .iter()
+        .flat_map(|message| match message.method {
+            "$acceptEditorTabModel" => message.args[0].as_array().into_iter().flatten().flat_map(|group| group["tabs"].as_array().into_iter().flatten()).collect(),
+            "$acceptTabOperation" => vec![&message.args[0]["tabDto"]],
+            _ => Vec::new(),
+        })
+        .last()
+        .expect("the host has the playground's tab");
+    assert_eq!((&tab["label"], &tab["input"], tab.get("editorId")), (&json!("Editor Playground"), &json!({ "kind": 0 }), None));
+    assert!(tab["id"].as_str().unwrap().starts_with("0~undefined-workbench.editors.walkThroughInput-walkThrough:"), "{}", tab["id"]);
 }

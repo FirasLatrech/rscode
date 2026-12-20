@@ -12,7 +12,7 @@ use super::Workbench;
 use super::code_actions::{CodeActionSet, RowLook};
 use crate::action_list::{ActionList, Item, ItemKind, Options};
 use crate::commands::Outcome;
-use crate::editor::{Position, column_x};
+use crate::editor::Position;
 use crate::terminal::quick_fix::QuickFix;
 
 const UI_FONT: &str = ".SystemUIFont";
@@ -119,7 +119,7 @@ impl Workbench {
     }
 
     /// `codeActionMenuVisible` and `codeActionMenuFilterFocused`.
-    pub(super) fn action_widget_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn action_widget_context(&self, context: &mut crate::contextkey::KeyContext) {
         context.insert("codeActionMenuVisible".into(), json!(self.action_widget.shown.is_some()));
         context.insert("codeActionMenuFilterFocused".into(), json!(self.action_widget.shown.as_ref().is_some_and(|shown| shown.list.filter_focused)));
     }
@@ -287,9 +287,9 @@ impl Workbench {
             Anchor::Position(position) => {
                 let editor = self.editors.active()?;
                 let viewport = self.editors.viewport;
-                let text = editor.document().lines.get(position.line)?.clone();
+                editor.document().lines.get(position.line)?;
                 let bounds = self.text_area_bounds.get();
-                let x = column_x(&text, position.column, editor.document().indentation.tab_size) * viewport.char_width - editor.scroll.left + content_left;
+                let x = editor.column_x_of(position.line, position.column) * viewport.char_width - editor.scroll.left + content_left;
                 let y = editor.line_top(editor.view_line(position.line), viewport) - editor.scroll.top + viewport.line_height;
                 point(bounds.origin.x + x, bounds.origin.y + y)
             }
@@ -435,7 +435,7 @@ fn row_width(item: &Item<usize>, looks: &[RowLook], list: &ActionList<usize>, wi
     padding + ICON_SIZE + 2. * GAP + text_width(label, FONT_SIZE, FontWeight::NORMAL, window) + keybinding
 }
 
-fn text_width(text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
+pub(super) fn text_width(text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
     let font = gpui::Font { weight, ..gpui::font(UI_FONT) };
     let run = TextRun { len: text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
     f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)

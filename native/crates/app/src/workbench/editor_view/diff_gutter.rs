@@ -2,7 +2,6 @@
 //! and the `diffEditor/gutter/hunk` actions of extensions (git's Stage Block), shown for the change at the cursor
 //! and for every change while the pointer is over the column. The text diff editor and each multi diff file have one.
 
-use std::collections::HashMap;
 
 use gpui::{Bounds, Context, Div, MouseButton, MouseDownEvent, Pixels, SharedString, div, prelude::*, px};
 use serde_json::{Value, json};
@@ -67,7 +66,7 @@ impl Workbench {
     }
 
     fn diff_hunk_actions(&self, input: &DiffInput, menu: MenuId) -> Vec<HunkAction> {
-        let mut context = HashMap::new();
+        let mut context = crate::contextkey::KeyContext::default();
         self.insert_diff_editor_context(&mut context);
         self.hunk_actions(menu, Some(&input.modified), input.inline_now, &context)
     }
@@ -76,11 +75,11 @@ impl Workbench {
     /// Block or Revert Selection where the modified side is writable (diffEditor.contribution.ts, an arrow side by side
     /// and a discard icon inline), then the extensions' `primary` items. A missing modified side is an empty read-only
     /// model (multiDiffEditorInput.ts `getReadonlyConfiguration`).
-    pub(super) fn hunk_actions(&self, menu: MenuId, modified: Option<&Side>, inline: bool, context: &HashMap<String, Value>) -> Vec<HunkAction> {
+    pub(super) fn hunk_actions(&self, menu: MenuId, modified: Option<&Side>, inline: bool, context: &crate::contextkey::KeyContext) -> Vec<HunkAction> {
         let mut actions = Vec::new();
         if modified.is_some_and(|modified| self.readonly(&modified.scheme, &modified.path).is_none()) {
             let icon = if inline { "discard" } else { "arrow-right" };
-            let title = if menu == MenuId::DiffEditorSelectionToolbar { "Revert Selection" } else { "Revert Block" };
+            let title = if menu == MenuId::DiffEditorSelectionToolbar { crate::nls::localize_key(Some("vs/editor/browser/widget/diffEditor/diffEditor.contribution#revertSelection"), "Revert Selection") } else { crate::nls::localize_key(Some("vs/editor/browser/widget/diffEditor/diffEditor.contribution#revertHunk"), "Revert Block") };
             actions.push(HunkAction { command: REVERT.into(), icon: icon.into(), title: title.into() });
         }
         for action in menu_actions(&self.menus, menu, context) {
@@ -153,7 +152,7 @@ impl Workbench {
             if !overflow.is_empty() {
                 let overflow = overflow.to_vec();
                 let context = item.context.clone();
-                buttons = buttons.child(self.hunk_button(&key, "ellipsis", "More Actions...", "", Value::Null, cx).on_mouse_down(
+                buttons = buttons.child(self.hunk_button(&key, "ellipsis", &crate::nls::localize_key(Some("vs/base/browser/ui/toolbar/toolbar#moreActions"), "More Actions..."), "", Value::Null, cx).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
@@ -256,7 +255,9 @@ impl Workbench {
             }
         };
         if in_active_diff {
-            return self.run_indenting(move |editor, _| editor.execute_edits(edits.clone(), None, EditReason::Unknown("revert")).into_iter().collect(), cx);
+            // diffEditorWidget.ts `revertRangeMappings` runs the edits on `this._editors.modified`, whichever side has the focus.
+            let Some(model_id) = self.editors.active_diff().and_then(|input| self.editors.diff_modified(input)).map(|editor| editor.model_id) else { return crate::commands::Outcome::done() };
+            return self.with_code_editor(model_id, move |workbench| workbench.run_indenting(move |editor, _| editor.execute_edits(edits.clone(), None, EditReason::Unknown("revert")).into_iter().collect(), cx));
         }
         let Some(model) = self.editors.model_mut(scheme, path) else { return crate::commands::Outcome::done() };
         model.push_undo_stop();
@@ -502,6 +503,225 @@ mod tests {
         cx.simulate_click(revert.center(), gpui::Modifiers::default());
         let text = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.join("\n"));
         assert_eq!(text, "one\nalpha beta gamma DELTA\nfour\nFIVE\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// rscode#531: Revert Block edits the modified side of the diff, whichever side has the focus
+    /// (diffEditorWidget.ts revertRangeMappings executes on this._editors.modified).
+    #[gpui::test]
+    fn revert_block_edits_the_modified_side_whichever_side_has_the_focus(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-diff-revert-side-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "a\nb\nc\nd\n").unwrap();
+        std::fs::write(&b, "a\nX\nY\nc\nd\n").unwrap();
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        let uri = |path: &std::path::Path| exthost::scan::file_uri(path);
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command("selectForCompare", vec![uri(&a)], window, cx));
+            drop(workbench.execute_command("compareFiles", vec![uri(&b)], window, cx));
+        });
+        cx.run_until_parked();
+        // diffEditorCommandsService.ts focusInDiffEditor: the secondary side is the original one.
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.compareEditor.focusSecondarySide", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..3 {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+        };
+        draw(cx);
+        let focused = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+        assert_eq!(focused, a, "the original side has the focus");
+        let caret = vec![crate::editor::Selection::caret(Position::new(4, 1))];
+        workbench.update(cx, |workbench, _| workbench.editors.active_diff_modified_mut().unwrap().selections = caret.clone());
+        let revert = cx.debug_bounds("diff-hunk-diff-gutter-0-diffEditor.revert-arrow-right").expect("the change shows Revert Block");
+        cx.simulate_click(revert.center(), gpui::Modifiers::default());
+        draw(cx);
+        let (original, modified) = workbench.read_with(cx, |workbench, _| (workbench.editors.model("file", &a).unwrap().document().lines.join("\n"), workbench.editors.model("file", &b).unwrap().document().lines.join("\n")));
+        assert_eq!(modified, "a\nb\nc\nd\n", "the block goes into the modified side");
+        assert_eq!(original, "a\nb\nc\nd\n", "the original side keeps its text");
+        // The undo element keeps the cursors of the editor that ran the edit: the diff's own modified editor.
+        let undone = workbench.update(cx, |workbench, _| {
+            let editor = workbench.editors.active_diff_modified_mut().unwrap();
+            editor.undo();
+            editor.selections.clone()
+        });
+        assert_eq!(undone, caret, "the revert ran in the diff's modified editor");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression for #719: `providerFilesChanged` for an open `git:` model in a local folder workspace must
+    /// reload the model so staging a second hunk builds on top of the first staged hunk instead of dropping it.
+    #[gpui::test]
+    fn staging_a_second_hunk_reloads_the_git_original_model(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-diff-stage-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        let index_initial = "a1\nmid1\nmid2\nb1\n";
+        let working_tree = "A1\nmid1\nmid2\nB1\n";
+        std::fs::write(&file, working_tree).unwrap();
+
+        let workspace = config::workspace::Workspace::folder(dir.clone());
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+
+        let git_uri = json!({ "scheme": "git", "path": "/repo/a.txt", "query": "{\"path\":\"/repo/a.txt\",\"ref\":\"~\"}" });
+        let file_uri = crate::editor::uri_value("file", &file);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![git_uri.clone(), file_uri.clone()], window, cx)));
+        let resolve = receiver.try_iter().find(|message| message.method == "resolveTextContent").expect("opens git original via provider");
+        let _ = resolve.reply.expect("call").send(Ok(json!(index_initial.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Stage first hunk (a1 -> A1): `originalWithModifiedChanges` contains A1 and still-unstaged b1.
+        let staged_after_first = workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap();
+            let changes = &diff.diff.as_ref().unwrap().diff.changes;
+            assert_eq!(changes.len(), 2, "two distant hunks before staging");
+            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0])["originalWithModifiedChanges"].as_str().unwrap().to_owned()
+        });
+        assert_eq!(staged_after_first, "A1\nmid1\nmid2\nb1\n");
+
+        // Git extension fires `$onFileSystemChange` -> `providerFilesChanged` for the updated `git:` index URI.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.answer_host_request("workbench", "providerFilesChanged", &[json!([{ "type": 0, "resource": git_uri }])], window, cx).unwrap();
+        });
+        let reload = receiver
+            .try_iter()
+            .find(|message| message.method == "resolveTextContent" && message.args.first() == Some(&git_uri))
+            .expect("providerFilesChanged reloads the open git: model");
+        let _ = reload.reply.expect("call").send(Ok(json!(staged_after_first.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Only the second hunk remains, and staging it preserves the first hunk too.
+        let staged_after_second = workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap();
+            let changes = &diff.diff.as_ref().unwrap().diff.changes;
+            assert_eq!(changes.len(), 1, "first hunk disappears from Changes once index reloads");
+            hunk_context(workbench, Some(&diff.original), &diff.modified, &changes[0])["originalWithModifiedChanges"].as_str().unwrap().to_owned()
+        });
+        assert_eq!(staged_after_second, working_tree, "staging the second hunk preserves the first");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression for PR #735 review: rapid `providerFilesChanged` events (stale-first then fresh-second, and
+    /// out-of-order async `resolveTextContent` completion) must not let an older stale reply overwrite a newer reload.
+    #[gpui::test]
+    fn provider_reload_ignores_stale_out_of_order_replies(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("code-gpui-diff-reload-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        let index_initial = "a1\nmid1\nmid2\nb1\n";
+        let staged_first = "A1\nmid1\nmid2\nb1\n";
+        let working_tree = "A1\nmid1\nmid2\nB1\n";
+        std::fs::write(&file, working_tree).unwrap();
+
+        let workspace = config::workspace::Workspace::folder(dir.clone());
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+
+        let git_uri = json!({ "scheme": "git", "path": "/repo/a.txt", "query": "{\"path\":\"/repo/a.txt\",\"ref\":\"~\"}" });
+        let file_uri = crate::editor::uri_value("file", &file);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![git_uri.clone(), file_uri.clone()], window, cx)));
+        let resolve = receiver.try_iter().find(|message| message.method == "resolveTextContent").expect("opens git original via provider");
+        let _ = resolve.reply.expect("call").send(Ok(json!(index_initial.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // 1. Stale-first, then fresh-second reload events completing in order.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.answer_host_request("workbench", "providerFilesChanged", &[json!([{ "type": 0, "resource": git_uri }])], window, cx).unwrap();
+        });
+        let stale_first = receiver
+            .try_iter()
+            .find(|message| message.method == "resolveTextContent" && message.args.first() == Some(&git_uri))
+            .expect("first reload calls resolveTextContent");
+        let _ = stale_first.reply.expect("call").send(Ok(json!(index_initial.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.answer_host_request("workbench", "providerFilesChanged", &[json!([{ "type": 0, "resource": git_uri }])], window, cx).unwrap();
+        });
+        let fresh_second = receiver
+            .try_iter()
+            .find(|message| message.method == "resolveTextContent" && message.args.first() == Some(&git_uri))
+            .expect("second reload calls resolveTextContent");
+        let _ = fresh_second.reply.expect("call").send(Ok(json!(staged_first.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let (original_text, hunk_count) = workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap();
+            let original = workbench.editors.model(&diff.original.scheme, &diff.original.path).unwrap().document().lines.join("\n");
+            (original, diff.diff.as_ref().unwrap().diff.changes.len())
+        });
+        assert_eq!(original_text, staged_first, "fresh second reload updates the original model");
+        assert_eq!(hunk_count, 1, "one hunk remains after the first hunk is staged");
+
+        // 2. Out-of-order async completion: earlier slow stale reply resolves AFTER later fresh reply.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.answer_host_request("workbench", "providerFilesChanged", &[json!([{ "type": 0, "resource": git_uri }])], window, cx).unwrap();
+        });
+        let slow_stale = receiver
+            .try_iter()
+            .find(|message| message.method == "resolveTextContent" && message.args.first() == Some(&git_uri))
+            .expect("earlier reload calls resolveTextContent");
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.answer_host_request("workbench", "providerFilesChanged", &[json!([{ "type": 0, "resource": git_uri }])], window, cx).unwrap();
+        });
+        let fast_fresh = receiver
+            .try_iter()
+            .find(|message| message.method == "resolveTextContent" && message.args.first() == Some(&git_uri))
+            .expect("later reload calls resolveTextContent");
+
+        // Resolve the later fresh reply first.
+        let _ = fast_fresh.reply.expect("call").send(Ok(json!(working_tree.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let original_after_fresh = workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap();
+            workbench.editors.model(&diff.original.scheme, &diff.original.path).unwrap().document().lines.join("\n")
+        });
+        assert_eq!(original_after_fresh, working_tree, "later fresh reply updates the model");
+
+        // Now resolve the earlier slow stale reply: it must be ignored.
+        let _ = slow_stale.reply.expect("call").send(Ok(json!(staged_first.as_bytes().to_vec())));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let (original_after_stale, remaining_hunks) = workbench.read_with(cx, |workbench, _| {
+            let diff = workbench.editors.active_diff().unwrap();
+            let original = workbench.editors.model(&diff.original.scheme, &diff.original.path).unwrap().document().lines.join("\n");
+            (original, diff.diff.as_ref().unwrap().diff.changes.len())
+        });
+        assert_eq!(original_after_stale, working_tree, "stale out-of-order reply must not overwrite newer content");
+        assert_eq!(remaining_hunks, 0, "diff stays clean after ignoring stale reply");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

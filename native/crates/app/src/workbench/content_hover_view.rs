@@ -86,19 +86,22 @@ impl Workbench {
         let anchor_top = editor.line_top(view_line, self.editors.viewport) - editor.scroll.top;
         let space_above = editor_bounds.origin.y + anchor_top - TOP_HEIGHT;
         let space_below = window_size.height - (editor_bounds.origin.y + anchor_top + font.line_height) - BOTTOM_HEIGHT;
-        let height = size.height.min(space_above.max(space_below).min(size.height));
-        let above = match self.hover_settings(editor).above {
-            true => height <= space_above.min(size.height),
-            false => height > space_below.min(size.height),
-        };
-        let top = if above { anchor_top - size.height } else { anchor_top + font.line_height };
         // contentHoverWidget.ts `_updateMaxDimensions` and `_findMaximumRenderingHeight`.
         let last_size = self.content_hover.last_size;
         // contentWidgets.ts `_getMaxWidth`: an overflowing widget keeps OVERFLOWING_WIDGET_WINDOW_PADDING from both window edges.
         let page_max_width = (window_size.width - 2. * 15.).max(0.);
         let max_width = (editor_bounds.size.width * 0.66).max(750.).max(last_size.0).min(page_max_width);
+        let base_max_height = (editor_bounds.size.height / 4.).max(250.).max(last_size.1);
+        let desired_height = if user_size.is_some() { size.height } else { size.height.min(base_max_height + 2.) };
+        let height = desired_height.min(space_above.max(space_below).min(desired_height));
+        let above = match self.hover_settings(editor).above {
+            true => height <= space_above.min(desired_height),
+            false => height > space_below.min(desired_height),
+        };
         let space = if above { space_above } else { space_below };
-        let max_height = (editor_bounds.size.height / 4.).max(250.).max(last_size.1).min(space);
+        let max_height = base_max_height.min(space).max(0.);
+        let rendered_height = if user_size.is_some() { size.height } else { size.height.min(max_height + 2.) };
+        let top = if above { anchor_top - rendered_height } else { anchor_top + font.line_height };
         let limits = ResizeLimits {
             min: (self.content_hover.natural_width.get().map_or(MIN_WIDTH, |width| (width + 2.).min(MIN_WIDTH)), font.line_height + 8.),
             max: (max_width, max_height + 2.),
@@ -547,7 +550,7 @@ impl Workbench {
         let marker_for_fixes = marker.clone();
         let mut actions = div().w_full().flex().px(px(8.)).bg(self.color("editorHoverWidget.statusBarBackground"));
         if matches!(marker.severity, ERROR | WARNING | INFO) {
-            let label = self.hover_action_label("View Problem", "editor.action.marker.next", window);
+            let label = self.hover_action_label(&crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/markerHoverParticipant#view problem"), "View Problem"), "editor.action.marker.next", window);
             let action = div()
                 .id("content-hover-view-problem")
                 .relative()
@@ -569,7 +572,7 @@ impl Workbench {
             actions = match self.marker_quick_fix_status(&marker_for_fixes) {
                 super::code_actions::QuickFixStatus::Text(text) => actions.child(div().child(text)),
                 super::code_actions::QuickFixStatus::QuickFix => {
-                    let label = self.hover_action_label("Quick Fix...", "editor.action.quickFix", window);
+                    let label = self.hover_action_label(&crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/markerHoverParticipant#quick fixes"), "Quick Fix..."), "editor.action.quickFix", window);
                     let bounds = self.code_actions.marker_fixes.label_bounds.clone();
                     let measure = gpui::canvas(move |element_bounds, _, _| bounds.set(element_bounds.map(f32::from)), |_, _, _, _| ()).absolute().inset_0();
                     let action = div()
@@ -609,17 +612,17 @@ impl Workbench {
     pub(super) fn marker_status_bar_accessible_content(&self, marker: &Marker, window: &Window) -> String {
         let mut actions = Vec::new();
         if matches!(marker.severity, ERROR | WARNING | INFO) {
-            actions.push(("View Problem", "editor.action.marker.next"));
+            actions.push((crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/markerHoverParticipant#view problem"), "View Problem"), "editor.action.marker.next"));
         }
         if self.active_editor_readonly().is_none() && matches!(self.marker_quick_fix_status(marker), super::code_actions::QuickFixStatus::QuickFix) {
-            actions.push(("Quick Fix...", "editor.action.quickFix"));
+            actions.push((crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/markerHoverParticipant#quick fixes"), "Quick Fix..."), "editor.action.quickFix"));
         }
         let context = self.key_context(window);
-        let mut description = vec!["This is a hover status bar.".to_owned()];
+        let mut description = vec![crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/contentHoverRendered#hoverAccessibilityStatusBar"), "This is a hover status bar.").into_owned()];
         for (label, command) in actions {
             description.push(match self.keybindings.resolver.lookup_primary_keybinding(command, &context) {
-                Some(item) => format!("It has an action with label {label} and keybinding {}.", crate::keybindings::label(&item.keybinding)),
-                None => format!("It has an action with label {label}."),
+                Some(item) => crate::nls::localize_args("vs/editor/contrib/hover/browser/contentHoverRendered#hoverAccessibilityStatusBarActionWithKeybinding", "It has an action with label {0} and keybinding {1}.", &[&label, &crate::keybindings::label(&item.keybinding)]),
+                None => crate::nls::localize_args("vs/editor/contrib/hover/browser/contentHoverRendered#hoverAccessibilityStatusBarActionWithoutKeybinding", "It has an action with label {0}.", &[&label]),
             });
         }
         description.join("\n")
@@ -671,17 +674,28 @@ fn highlight_range(parts: &[Part]) -> Option<(Position, Position)> {
 /// markerHoverParticipant.ts `getAccessibleContent`.
 pub(super) fn marker_accessible_content(marker: &Marker) -> String {
     let severity = match marker.severity {
-        ERROR => "Error",
-        WARNING => "Warning",
-        INFO => "Info",
-        HINT => "Hint",
-        _ => "",
+        ERROR => crate::nls::localize_key(Some("vs/platform/markers/common/markers#sev.error"), "Error"),
+        WARNING => crate::nls::localize_key(Some("vs/platform/markers/common/markers#sev.warning"), "Warning"),
+        INFO => crate::nls::localize_key(Some("vs/platform/markers/common/markers#sev.info"), "Info"),
+        HINT => crate::nls::localize_key(Some("vs/editor/contrib/hover/browser/markerHoverParticipant#hint"), "Hint"),
+        _ => std::borrow::Cow::Borrowed(""),
     };
-    let mut lines = vec![format!("{severity}: {}", marker.message)];
+    let mut lines = vec![crate::nls::localize_args("vs/editor/contrib/hover/browser/markerHoverParticipant#diagnosticMessage", "{0}: {1}", &[&severity, &marker.message])];
     for related in marker.related_information.as_array().into_iter().flatten() {
         let resource = super::host_requests::uri_parts(&related["resource"]).ok().map(|(scheme, path)| crate::editor::uri_string(scheme, &path));
         let basename = resource.as_deref().and_then(|uri| uri.rsplit('/').next()).unwrap_or_default().to_string();
         lines.push(format!("{basename}({}, {}): {}", related["startLineNumber"], related["startColumn"], related["message"].as_str().unwrap_or_default()));
     }
     lines.join("\n")
+}
+
+#[test]
+fn editor_localization_hover_keeps_the_provider_diagnostic() {
+    let marker = Marker::new("example", "file:///test", &serde_json::json!({"message": "Find {0}", "severity": ERROR})).unwrap();
+    assert_eq!(marker_accessible_content(&marker), "Error: Find {0}");
+    let _pack = crate::nls::test_pack::set(serde_json::json!({
+        "vs/platform/markers/common/markers": {"sev.error": "Błąd"},
+        "vs/editor/contrib/hover/browser/markerHoverParticipant": {"diagnosticMessage": "{1} ({0})"}
+    }));
+    assert_eq!(marker_accessible_content(&marker), "Find {0} (Błąd)");
 }

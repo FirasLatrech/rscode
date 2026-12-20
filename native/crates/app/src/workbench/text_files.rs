@@ -3,24 +3,28 @@
 //! `suggestSavePath`), Save without Formatting, revert, and models following their file on disk
 //! (textFileEditorModelManager.ts and textFileEditorModel.ts `onDidFilesChange`, editorService.ts watchers).
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use config::configuration::Overrides;
+use config::service::layout::LAYOUT_SETTINGS_SCHEME;
 use exthost::main_thread_files::resource;
 use files::encoding;
 use files::user_data::FileUserDataProvider;
 use files::watcher::{Change, ChangeType, Watcher};
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, MouseUpEvent, PromptLevel, Window};
 use serde_json::{Value, json};
 
 use super::Workbench;
-use super::actions::when_saved;
+use super::actions::{CloseOrigin, when_saved};
 use super::auto_save::SaveReason;
-use super::host_requests::uri_parts;
+use super::host_requests::{saved_already, uri_parts};
+use super::modal_editor_group::PREFERENCES_EDITOR_SCHEME;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::text_input::SavePhase;
 use crate::commands::Outcome;
@@ -32,14 +36,17 @@ use crate::languages::{BINARY_TEXT_FILE_MODE, PLAINTEXT};
 use crate::notifications::{Action, Notification, Run, Severity};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 mod untitled_tests;
 
 /// `ITextFileSaveOptions`: `force` writes a clean model too; `unlock` makes a write locked file writable first;
 /// `elevated` writes as the superuser.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub(super) struct SaveOptions {
+    pub close: Option<Rc<CloseOrigin>>,
+    pub destination: Option<Rc<CloseDestination>>,
+    pub pending: Option<Rc<PathBuf>>,
     pub force: bool,
     pub skip_participants: bool,
     /// The code actions on save ran already.
@@ -47,6 +54,19 @@ pub(super) struct SaveOptions {
     pub ignore_modified_since: bool,
     pub unlock: bool,
     pub elevated: bool,
+}
+
+impl SaveOptions {
+    pub(super) fn close_guard(&self) -> Option<&Rc<CloseOrigin>> {
+        self.close.as_ref()
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct CloseDestination {
+    path: PathBuf,
+    actual: Option<PathBuf>,
+    stat: Option<Stat>,
 }
 
 /// Why a write failed: the `FileOperationResult` the save error message depends on, or another error's message.
@@ -64,7 +84,9 @@ type Stat = (SystemTime, u64);
 
 #[derive(Default)]
 pub(super) struct TextFiles {
-    stats: HashMap<(String, PathBuf), Stat>,
+    pub(super) stats: HashMap<(String, PathBuf), Stat>,
+    pending_files: Vec<Weak<PathBuf>>,
+    closing_drafts: Vec<Weak<CloseOrigin>>,
     /// textFileEditorModel.ts `preferredLanguageId`: models whose language was picked, which `files.associations`
     /// leaves alone.
     pub preferred_languages: HashSet<(String, PathBuf)>,
@@ -78,6 +100,10 @@ pub(super) struct TextFiles {
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
+    /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
+    /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
+    provider_reload_generations: HashMap<(String, PathBuf), u64>,
+    next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
 }
@@ -146,13 +172,34 @@ impl Workbench {
 
     /// `editorService.openEditor({ resource: undefined, options: { pinned: true }, languageId })`: a new untitled model.
     pub(super) fn open_untitled(&mut self, language: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
-        let language = self.untitled_language(language);
-        let document = TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap());
-        self.leave_locked_group("untitled", &path);
+        let document = self.untitled_document(language);
+        self.leave_locked_group("untitled", &document.path);
         self.editors.open(document, false);
         window.focus(&self.editor_focus, cx);
         self.editors_changed(cx);
+    }
+
+    /// multiEditorTabsControl.ts: a double click on the tabs container itself, which the tabs and the editor actions
+    /// stop, opens an untitled editor pinned at the end of `group`, the group given explicitly, so also a locked one.
+    pub(super) fn double_click_tabs_container(&mut self, group: u32, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.click_count != 2 {
+            return;
+        }
+        cx.stop_propagation();
+        self.activate_group(group);
+        let document = self.untitled_document(None);
+        self.editors.open(document, false);
+        let index = self.editors.active_index().expect("the untitled editor just opened");
+        self.editors.move_editor(index, self.editors.editors.len() - 1);
+        window.focus(&self.editor_focus, cx);
+        self.editors_changed(cx);
+    }
+
+    /// An empty untitled model with the first free `Untitled-N` name.
+    fn untitled_document(&self, language: Option<String>) -> TextDocument {
+        let path = (1..).map(|n| PathBuf::from(format!("Untitled-{n}"))).find(|path| self.editors.model("untitled", path).is_none()).expect("a free name");
+        let language = self.untitled_language(language);
+        TextDocument::untitled(&path, "", language.as_deref(), &self.languages, &self.settings.lock().unwrap())
     }
 
     /// untitledTextEditorService.ts `massageOptions` for a model without an associated file: `language`, else
@@ -165,6 +212,15 @@ impl Workbench {
             _ => language,
         };
         language.filter(|id| self.languages.is_registered(id))
+    }
+
+    /// Record the stat of the version the editor sees, separately from
+    /// subsequent reads by the extension host or the conflict editor.
+    pub(super) fn read_layout_text(&mut self, path: &Path) -> Result<String, String> {
+        let mut settings = self.settings.lock().unwrap();
+        let file = settings.layout_file(&path.to_string_lossy()).ok_or_else(|| crate::nls::localize_key(Some("vs/workbench/contrib/namedLayouts/browser/layoutSettingsFileSystemProvider#layoutSettingsNotFound"), "The layout does not exist.").into_owned())?;
+        self.text_files.stats.insert((LAYOUT_SETTINGS_SCHEME.into(), path.to_path_buf()), file.stat());
+        Ok(file.content.clone())
     }
 
     /// A model of a disk provider's resource (`on_disk`), its stat kept for the save conflict check.
@@ -217,11 +273,22 @@ impl Workbench {
     /// `textFileService.save` of a model: an untitled one asks for a path (Save As), a read-only one is not saved, a
     /// clean one is written only with `force`; save participants run first unless skipped. The receiver answers
     /// whether the model was saved.
-    pub(super) fn save_model_with(&mut self, scheme: String, path: PathBuf, reason: SaveReason, options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+    pub(super) fn save_model_with(&mut self, scheme: String, path: PathBuf, reason: SaveReason, mut options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        // preferencesEditorInput.ts `SettingsEditor2Input` and the other preferences editors are not working
+        // copies: their placeholder model has no file system provider, so a save (Ctrl+S, force) is a no-op
+        // instead of an ENOPRO write to `vscode-settings:/settingseditor` (#850).
+        if scheme == PREFERENCES_EDITOR_SCHEME {
+            let (sender, receiver) = oneshot::channel();
+            let _ = sender.send(true);
+            return receiver;
+        }
         if scheme == SEARCH_EDITOR_SCHEME {
             return self.save_search_editor(path, cx);
         }
-        if scheme == "untitled" {
+        if options.close_guard().is_some_and(|origin| !origin.is_current(self)) {
+            return saved_already(false);
+        }
+        if scheme == "untitled" && options.destination.is_none() {
             return self.save_untitled(path, options, cx);
         }
         if scheme == super::url_actions::TRUSTED_DOMAINS_SCHEME {
@@ -246,26 +313,34 @@ impl Workbench {
             return receiver;
         }
         if !options.skip_participants && !options.skip_code_actions
-            && let Some(actions) = self.code_actions_on_save(&scheme, &path, reason, cx)
+            && let Some(actions) = self.code_actions_on_save(&scheme, &path, reason, options.close_guard().cloned(), cx)
         {
+            if on_disk(&scheme) && options.pending.is_none() { options.pending = Some(self.track_file_save(&path)); }
             return self.save_after_code_actions(scheme, path, reason, options, actions, cx);
         }
         if !options.skip_participants {
-            if let Some(format) = self.format_on_save(&scheme, &path, reason, cx) {
+            if let Some(format) = self.format_on_save(&scheme, &path, reason, options.close_guard().cloned(), cx) {
+                if on_disk(&scheme) && options.pending.is_none() { options.pending = Some(self.track_file_save(&path)); }
                 return self.save_after_format(scheme, path, reason, options, format, cx);
             }
             self.run_save_participants(&scheme, &path, reason, SavePhase::All, cx);
+            if let Some(origin) = options.close_guard() { origin.changed(self); }
+        }
+        if let Some(destination) = &options.destination {
+            return saved_already(self.write_closing_draft(&path, destination, &options, cx));
         }
         let editor = self.editors.model(&scheme, &path).expect("participants keep the model");
         let version = editor.alternative_version_id();
         let bytes = editor.saved_bytes();
         if scheme == "file" && options.elevated {
+            let pending = options.pending.clone().unwrap_or_else(|| self.track_file_save(&path));
             let write = cx.background_executor().spawn({
                 let path = path.clone();
                 async move { write_elevated(&path, &bytes, options.unlock) }
             });
             cx.spawn(async move |workbench, cx| {
                 let written = write.await;
+                drop(pending);
                 let saved = workbench.update(cx, |workbench, cx| {
                     if let Some(stat) = written.is_ok().then(|| stat(&path)).flatten() {
                         workbench.text_files.stats.insert((scheme.clone(), path.clone()), stat);
@@ -279,10 +354,17 @@ impl Workbench {
             .detach();
             return receiver;
         }
-        if on_disk(&scheme) {
+        if on_disk(&scheme) || scheme == LAYOUT_SETTINGS_SCHEME {
             let language_id = editor.document().language_id.clone();
-            let written = self.write_text_file(&scheme, &path, &language_id, &bytes, options);
+            let written = self.write_text_file(&scheme, &path, &language_id, &bytes, &options);
             let saved = self.finish_save(&scheme, &path, version, written, cx);
+            if saved && scheme == LAYOUT_SETTINGS_SCHEME {
+                let before = self.model_creation_options();
+                let change = self.settings.lock().unwrap().reload_layout_settings();
+                if !change.is_empty() {
+                    self.configuration_changed(&change, before, cx);
+                }
+            }
             self.save_signal(saved, reason);
             let _ = sender.send(saved);
             return receiver;
@@ -307,15 +389,29 @@ impl Workbench {
     /// fileService.ts `validateWriteFile` with the model's last stat as `mtime` and `etag`, then the write: a file
     /// changed on disk since (newer, and of another size) fails with `FILE_MODIFIED_SINCE` unless
     /// `files.saveConflictResolution` is `overwriteFileOnDisk`.
-    fn write_text_file(&mut self, scheme: &str, path: &Path, language_id: &str, bytes: &[u8], options: SaveOptions) -> Result<(), SaveError> {
+    fn write_text_file(&mut self, scheme: &str, path: &Path, language_id: &str, bytes: &[u8], options: &SaveOptions) -> Result<(), SaveError> {
         let overrides = Overrides { resource: Some(path), override_identifier: Some(language_id) };
         let resolution = self.settings.lock().unwrap().get_value(Some("files.saveConflictResolution"), &overrides);
         let prevent_conflicts = resolution != Some(json!("overwriteFileOnDisk"));
-        if let (true, false, Some(&(mtime, size)), Some((disk_mtime, disk_size))) = (prevent_conflicts, options.ignore_modified_since, self.text_files.stats.get(&(scheme.to_string(), path.to_path_buf())), stat(path))
+        let current = if scheme == LAYOUT_SETTINGS_SCHEME {
+            self.settings.lock().unwrap().layout_file(&path.to_string_lossy()).map(|file| file.stat())
+        } else {
+            stat(path)
+        };
+        if let (true, false, Some(&(mtime, size)), Some((disk_mtime, disk_size))) = (prevent_conflicts, options.ignore_modified_since, self.text_files.stats.get(&(scheme.to_string(), path.to_path_buf())), current)
             && mtime < disk_mtime
             && size != disk_size
         {
             return Err(SaveError::ModifiedSince);
+        }
+        if scheme == LAYOUT_SETTINGS_SCHEME {
+            let mut settings = self.settings.lock().unwrap();
+            let resource = path.to_string_lossy();
+            settings.write_layout_file(&resource, &String::from_utf8_lossy(bytes)).map_err(SaveError::Other)?;
+            if let Some(file) = settings.layout_file(&resource) {
+                self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), file.stat());
+            }
+            return Ok(());
         }
         files::unc::check_unc_access(path).map_err(|error| SaveError::Other(files::unc::provider_message(&error)))?;
         if options.unlock {
@@ -371,41 +467,41 @@ impl Workbench {
             None => json!({ "$mid": 1, "scheme": scheme, "authority": "", "path": path, "query": "", "fragment": "" }),
         };
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        let action = |id: &str, label: &str| Action { id: id.into(), label: label.into(), run: Run::Command(id.into(), vec![uri_value.clone()]) };
+        let action = |id: &str, label: String| Action { id: id.into(), label, run: Run::Command(id.into(), vec![uri_value.clone()]) };
         let mut notification = match error {
             // A save from the opened conflict editor shows its help again (`activeConflictResolutionResource`).
             SaveError::ModifiedSince if self.active_conflict_resolution_path().is_some_and(|conflict| conflict == path) => {
                 return self.show_conflict_editor_help(&uri, true);
             }
             SaveError::ModifiedSince => {
-                let message = format!("Failed to save '{name}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.");
+                let message = crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#staleSaveError", "Failed to save '{0}': The content of the file is newer. Please compare your version with the file contents or overwrite the content of the file with your changes.", &[&name]);
                 let mut notification = Notification::new(Severity::Error, message);
-                notification.primary = vec![action("workbench.files.action.resolveConflict", "Compare"), action("workbench.files.action.saveIgnoreModifiedSince", "Overwrite")];
+                notification.primary = vec![action("workbench.files.action.resolveConflict", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#compareChanges"), "Compare").into_owned()), action("workbench.files.action.saveIgnoreModifiedSince", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#overwrite"), "Overwrite").into_owned())];
                 let configure = Run::Command("workbench.action.openSettings".into(), vec![json!("files.saveConflictResolution")]);
-                notification.secondary = vec![Action { id: "workbench.files.action.configureSaveConflict".into(), label: "Configure".into(), run: configure }];
+                notification.secondary = vec![Action { id: "workbench.files.action.configureSaveConflict".into(), label: crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#configure"), "Configure").into_owned(), run: configure }];
                 notification
             }
             error => {
-                let elevated = |label: &str, unlock: bool| Action {
+                let elevated = |label: String, unlock: bool| Action {
                     id: "workbench.files.action.saveModelElevated".into(),
-                    label: label.into(),
+                    label,
                     run: Run::Command("workbench.files.action.saveModelElevated".into(), vec![uri_value.clone(), json!(unlock)]),
                 };
                 let (message, first) = match error {
                     SaveError::WriteLocked { tried_unlock: true } => {
-                        (format!("Failed to save '{name}': File is read-only. Select 'Overwrite as Sudo' to retry as superuser."), elevated("Overwrite as Sudo...", true))
+                        (crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#readonlySaveErrorSudo", "Failed to save '{0}': File is read-only. Select 'Overwrite as Sudo' to retry as superuser.", &[&name]), elevated(crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#overwriteElevatedSudo"), "Overwrite as Sudo...").into_owned(), true))
                     }
                     SaveError::WriteLocked { tried_unlock: false } => {
-                        (format!("Failed to save '{name}': File is read-only. Select 'Overwrite' to attempt to make it writeable."), action("workbench.files.action.unlock", "Overwrite"))
+                        (crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#readonlySaveError", "Failed to save '{0}': File is read-only. Select 'Overwrite' to attempt to make it writeable.", &[&name]), action("workbench.files.action.unlock", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#overwrite"), "Overwrite").into_owned()))
                     }
                     SaveError::PermissionDenied => {
-                        (format!("Failed to save '{name}': Insufficient permissions. Select 'Retry as Sudo' to retry as superuser."), elevated("Retry as Sudo...", false))
+                        (crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#permissionDeniedSaveErrorSudo", "Failed to save '{0}': Insufficient permissions. Select 'Retry as Sudo' to retry as superuser.", &[&name]), elevated(crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#saveElevatedSudo"), "Retry as Sudo...").into_owned(), false))
                     }
-                    SaveError::Other(message) => (format!("Failed to save '{name}': {message}"), action("workbench.files.action.saveModel", "Retry")),
+                    SaveError::Other(message) => (crate::nls::localize_args("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#genericSaveError", "Failed to save '{0}': {1}", &[&name, &message]), action("workbench.files.action.saveModel", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#retry"), "Retry").into_owned())),
                     SaveError::ModifiedSince => unreachable!("matched above"),
                 };
                 let mut notification = Notification::new(Severity::Error, message);
-                notification.primary = vec![first, action("workbench.files.action.saveModelAs", "Save As..."), action("workbench.files.action.revertModel", "Revert")];
+                notification.primary = vec![first, action("workbench.files.action.saveModelAs", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/fileConstants#saveAs"), "Save As...").into_owned()), action("workbench.files.action.revertModel", crate::nls::localize_key(Some("vs/workbench/contrib/files/browser/editors/textFileSaveErrorHandler#revert"), "Revert").into_owned())];
                 notification
             }
         };
@@ -472,25 +568,34 @@ impl Workbench {
         if on_disk(&scheme) && path == target {
             return self.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { force: true, ..options }, cx);
         }
+        let close_to = if options.close.is_some() {
+            let Some(destination) = self.close_destination(&target) else {
+                self.close_destination_unavailable(&target);
+                return saved_already(false);
+            };
+            Some(Rc::new(destination))
+        } else {
+            None
+        };
         let readonly = self.readonly("file", &target).is_some();
         let associated = scheme == "untitled" && self.editors.model(&scheme, &path).is_some_and(|model| model.text_model().associated_file);
-        let replace = associated && target == path && target.exists();
+        let replace = associated && target == path && close_to.as_ref().map_or_else(|| target.exists(), |destination| destination.stat.is_some());
         let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let folder = target.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
         let (sender, receiver) = oneshot::channel();
         let skip_dialogs = self.skip_dialogs;
         let this = cx.entity().downgrade();
         self.in_window(cx, move |_, window, cx| {
-            let readonly_message = (readonly && !skip_dialogs).then(|| (format!("'{name}' is marked as read-only. Do you want to save anyway?"), "Paths can be configured as read-only via settings.".to_owned(), "Save Anyway"));
+            let readonly_message = (readonly && !skip_dialogs).then(|| (crate::nls::localize_args("vs/workbench/services/textfile/browser/textFileService#confirmMakeWriteable", "'{0}' is marked as read-only. Do you want to save anyway?", &[&name]), crate::nls::localize_key(Some("vs/workbench/services/textfile/browser/textFileService#confirmMakeWriteableDetail"), "Paths can be configured as read-only via settings.").into_owned(), crate::nls::localize_key(Some("vs/workbench/services/textfile/browser/textFileService#makeWriteableButtonLabel"), "&&Save Anyway")));
             let replace_message = (replace && !skip_dialogs).then(|| {
-                let detail = format!("A file or folder with the name '{name}' already exists in the folder '{folder}'. Replacing it will overwrite its current contents.");
-                (format!("'{name}' already exists. Do you want to replace it?"), detail, "Replace")
+                let detail = crate::nls::localize_args("vs/workbench/services/textfile/browser/textFileService#overwriteIrreversible", "A file or folder with the name '{0}' already exists in the folder '{1}'. Replacing it will overwrite its current contents.", &[&name, &folder]);
+                (crate::nls::localize_args("vs/workbench/services/textfile/browser/textFileService#confirmOverwrite", "'{0}' already exists. Do you want to replace it?", &[&name]), detail, crate::nls::localize_key(Some("vs/workbench/services/textfile/browser/textFileService#replaceButtonLabel"), "&&Replace"))
             });
             window
                 .spawn(cx, async move |cx| {
                     // textFileService.ts `saveAs`: `confirmMakeWriteable` is answered before `confirmOverwrite` asks.
                     for (message, detail, primary) in [readonly_message, replace_message].into_iter().flatten() {
-                        let answer = cx.update(|window, cx| crate::dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Warning, &message, Some(&detail), &[primary, "Cancel"], None, cx));
+                        let answer = cx.update(|window, cx| crate::dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Warning, &message, Some(&detail), &[&primary, &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx));
                         let confirmed = match answer {
                             Ok(answer) => matches!(answer.await, Ok((0, _))),
                             Err(_) => false,
@@ -501,16 +606,107 @@ impl Workbench {
                         }
                     }
                     let saved = this.update(cx, |workbench, cx| {
+                        if let Some(destination) = &close_to
+                            && workbench.close_destination(&target).as_ref() != Some(destination.as_ref())
+                        {
+                            workbench.close_destination_unavailable(&target);
+                            return saved_already(false);
+                        }
+                        if options.close_guard().is_some_and(|origin| !origin.is_current(workbench)) {
+                            return saved_already(false);
+                        }
                         if readonly {
                             workbench.readonly_overrides.insert(("file".into(), target.clone()), false);
                         }
-                        workbench.do_save_as(&scheme, &path, target, options, cx)
+                        if close_to.is_some() {
+                            return workbench.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { destination: close_to, ..options }, cx);
+                        }
+                        saved_already(workbench.do_save_as(&scheme, &path, target, options, cx))
                     });
-                    let _ = sender.send(saved.unwrap_or(false));
+                    let saved = match saved {
+                        Ok(saved) => saved.await.unwrap_or(false),
+                        Err(_) => false,
+                    };
+                    let _ = sender.send(saved);
                 })
                 .detach();
         });
         receiver
+    }
+
+    pub(super) fn reserve_draft_close(&mut self, origin: &Rc<CloseOrigin>) -> bool {
+        self.text_files.closing_drafts.retain(|save| save.strong_count() > 0);
+        if self.text_files.closing_drafts.iter().filter_map(Weak::upgrade).any(|save| save.path == origin.path && save.is_current(self)) {
+            self.notify_error("This draft is already being saved.");
+            return false;
+        }
+        self.text_files.closing_drafts.push(Rc::downgrade(origin));
+        true
+    }
+
+    pub(super) fn track_file_save(&mut self, path: &Path) -> Rc<PathBuf> {
+        self.text_files.pending_files.retain(|save| save.strong_count() > 0);
+        let save = Rc::new(path.to_path_buf());
+        self.text_files.pending_files.push(Rc::downgrade(&save));
+        save
+    }
+
+    fn close_destination(&self, path: &Path) -> Option<CloseDestination> {
+        files::unc::check_unc_access(path).ok()?;
+        let real = OnceCell::new();
+        let target_identity = OnceCell::new();
+        let uri = crate::uri::Uri::file(&path.to_string_lossy());
+        let same_uri = |other: &Path| other == path || uri.is_equal_biased_ignore_path_case(&crate::uri::Uri::file(&other.to_string_lossy()));
+        let same_disk = |other: &Path| real.get_or_init(|| save_disk_path(path)).as_ref().is_some_and(|path| {
+            if unc_save_path(other) && !unc_save_path(path) { return false }
+            let Some(other) = save_disk_path(other) else { return false };
+            other == *path || target_identity.get_or_init(|| hard_link_id(path)).as_ref()
+                .is_some_and(|id| hard_link_id(&other).as_ref() == Some(id))
+        });
+        let mut compared = HashSet::new();
+        let occupied = self.editors.all_editors().any(|editor| {
+            let doc = editor.document();
+            on_disk(&doc.scheme) && (same_uri(&doc.path)
+                || (editor.is_dirty() || doc.scheme != "file") && compared.insert(Rc::as_ptr(&editor.model)) && same_disk(&doc.path))
+        });
+        let saving = self.text_files.pending_files.iter().filter_map(Weak::upgrade).any(|other| same_uri(&other) || same_disk(&other));
+        if occupied || saving {
+            return None;
+        }
+        Some(CloseDestination { path: path.to_owned(), actual: real.into_inner().unwrap_or_else(|| save_disk_path(path)), stat: stat(path) })
+    }
+
+    /// Write the prepared draft without putting its text in a live destination model.
+    fn write_closing_draft(&mut self, path: &Path, destination: &CloseDestination, options: &SaveOptions, cx: &mut Context<Self>) -> bool {
+        if options.close_guard().is_none_or(|origin| !origin.is_current(self)) {
+            return false;
+        }
+        let Some(editor) = self.editors.model("untitled", path) else { return false };
+        let (bytes, language) = (editor.saved_bytes(), editor.document().language_id.clone());
+        let target = &destination.path;
+        if self.readonly("file", target).is_some() || self.close_destination(target).as_ref() != Some(destination) {
+            self.close_destination_unavailable(target);
+            return false;
+        }
+        let saved = match self.write_text_file("file", target, &language, &bytes, options) {
+            Ok(()) => self.finish_save("file", target, 0, Ok(()), cx),
+            Err(error) => {
+                let reason = match error {
+                    SaveError::Other(text) => text,
+                    SaveError::ModifiedSince => "The destination changed on disk.".to_string(),
+                    _ => "The destination is not writable.".to_string(),
+                };
+                self.notify_error(format!("Could not save '{}'. {reason}", target.display()));
+                false
+            }
+        };
+        self.save_signal(saved, SaveReason::Explicit);
+        saved
+    }
+
+    fn close_destination_unavailable(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        self.notify_error(format!("Cannot safely save '{name}' while closing. The destination is open, read-only, or has changed. Try Save As or choose a different destination."));
     }
 
     /// `doSaveAsTextFile` and `editorService.saveAs`: the target's model takes the source's text, encoding, more
@@ -646,6 +842,12 @@ impl Workbench {
     /// `textFileService.revert` of a file's model: read again in its encoding (`forceResolveFromFile`) and clean; a
     /// file that is gone leaves the text and only cleans the model.
     pub(super) fn revert_text_file(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        if scheme == LAYOUT_SETTINGS_SCHEME && self.editors.model(scheme, path).is_some() {
+            let text = self.read_layout_text(path)?;
+            self.update_model(scheme, path, &text, true, cx);
+            self.close_save_error(&uri_string(scheme, path), cx);
+            return Ok(());
+        }
         if !on_disk(scheme) {
             if let Some(model) = self.editors.model_mut(scheme, path) {
                 model.mark_saved();
@@ -663,7 +865,7 @@ impl Workbench {
                 sent
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(format!("Unable to read file '{}' ({error})", path.display())),
+            Err(error) => return Err(crate::nls::localize_args("vs/platform/files/common/fileService#err.read", "Unable to read file '{0}' ({1})", &[&path.to_string_lossy(), &error.to_string()])),
         };
         let model = self.editors.model_mut(scheme, path).expect("found above");
         model.mark_saved();
@@ -724,6 +926,7 @@ impl Workbench {
         self.text_files.stats.retain(|key, _| models.contains(key));
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
+        self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_file();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
@@ -735,19 +938,24 @@ impl Workbench {
     /// `files_changed`.
     pub fn start_file_watcher(&mut self, cx: &mut Context<Self>) {
         let (sender, mut receiver) = mpsc::unbounded::<Vec<Change>>();
-        let mut watcher = match Watcher::new(move |changes| drop(sender.unbounded_send(changes))) {
+        let file_changes = self.file_changes.clone();
+        let mut watcher = match Watcher::new(move |changes| {
+            file_changes.publish(&changes);
+            drop(sender.unbounded_send(changes));
+        }) {
             Ok(watcher) => watcher,
             Err(error) => return eprintln!("[File Watcher] {error}"),
         };
         watcher.on_error(self.watch_errors.clone());
         let folders = self.workspace().map(|workspace| workspace.folders.as_slice()).unwrap_or_default();
         let watched = crate::extension_host_start::workspace_watches(folders, &self.settings.lock().unwrap());
+        // On the watcher's queue: a recursive watch walks every folder below its root before it returns, seconds in a
+        // large tree and forever in a mount that does not answer (rscode#848, rscode#1079).
         for (folder, excludes) in watched {
             self.text_files.next_watch += 1;
-            if let Err(error) = watcher.watch(self.text_files.next_watch, &folder, true, &excludes) {
-                eprintln!("[File Watcher] {}: {error}", folder.display());
-            }
+            watcher.queue_watch(self.text_files.next_watch, folder, true, excludes);
         }
+        self.file_changes.set_workspace_watcher(&watcher);
         self.text_files.watcher = Some(watcher);
         self.watch_visible_file();
         cx.spawn(async move |workbench, cx| {
@@ -779,16 +987,15 @@ impl Workbench {
         text_files.watched_files.retain(|path, id| {
             let keep = Some(path) == visible.as_ref();
             if !keep {
-                watcher.unwatch(*id);
+                watcher.queue_unwatch(*id);
             }
             keep
         });
         if let Some(path) = visible.filter(|path| !text_files.watched_files.contains_key(path)) {
+            // Queued behind the folders' watches, which hold the watcher until their walk ends.
             text_files.next_watch += 1;
-            match watcher.watch(text_files.next_watch, &path, false, &[]) {
-                Ok(()) => drop(text_files.watched_files.insert(path, text_files.next_watch)),
-                Err(error) => eprintln!("[File Watcher] {}: {error}", path.display()),
-            }
+            watcher.queue_watch(text_files.next_watch, path.clone(), false, Vec::new());
+            text_files.watched_files.insert(path, text_files.next_watch);
         }
     }
 
@@ -798,10 +1005,13 @@ impl Workbench {
     pub(super) fn files_changed(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
         self.search_editor_files_changed(&changes, cx);
         // explorerService.ts `onDidChangeFiles`: the tree reads the disk as it draws, so a file added to or deleted
-        // from a folder it shows draws it again.
+        // from a folder it shows draws it again; so does a shown folder deleted or added itself, a workspace folder
+        // above all, whose parent the tree does not show and whose deleted children `coalesce` drops.
         if let Some(tree) = self.folder.as_ref() {
+            // A `.gitignore` edit or a folder's change lists the rows again for `key_context` too.
+            tree.invalidate_rows();
             let shown = |folder: &Path| tree.is_expanded(folder) || tree.workspace.folders.iter().any(|root| root.fs_path() == folder);
-            if changes.iter().any(|change| change.kind != ChangeType::Updated && change.path.parent().is_some_and(shown)) {
+            if changes.iter().any(|change| change.kind != ChangeType::Updated && (shown(&change.path) || change.path.parent().is_some_and(shown))) {
                 cx.notify();
             }
         }
@@ -827,7 +1037,7 @@ impl Workbench {
                         self.reload_model(scheme, &change.path, cx);
                     }
                     if self.editors.model(super::save_conflict::CONFLICT_RESOLUTION_SCHEME, &change.path).is_some() {
-                        let _ = self.read_conflict_resolution_model(&change.path, cx);
+                        let _ = self.read_conflict_resolution_model(scheme, &change.path, cx);
                     }
                 }
                 ChangeType::Deleted if !self.text_files.orphaned.contains(&change.path) => {
@@ -875,6 +1085,47 @@ impl Workbench {
         self.update_model(scheme, path, &encoding::decode(&bytes, &encoding), true, cx);
         self.text_files.stats.insert(key, disk);
         cx.notify();
+    }
+
+    /// `FileService.onDidFilesChange` for a non-disk scheme (for example `git:`): reloads a clean open model
+    /// through its extension host provider (`resolveTextContent`) and applies the update via `update_model`.
+    pub(crate) fn reload_provider_model(&mut self, uri: &Value, cx: &mut Context<Self>) {
+        let Ok((scheme, path)) = super::host_requests::uri_parts(uri) else { return };
+        if on_disk(scheme) || scheme == "untitled" {
+            return;
+        }
+        let Some(model) = self.editors.model(scheme, &path) else { return };
+        if model.is_dirty() {
+            return;
+        }
+        let key = (scheme.to_owned(), path);
+        self.text_files.next_provider_reload = self.text_files.next_provider_reload.wrapping_add(1);
+        let generation = self.text_files.next_provider_reload;
+        self.text_files.provider_reload_generations.insert(key.clone(), generation);
+        let read = self.host.call("workbench", "resolveTextContent", vec![uri.clone()]);
+        cx.spawn(async move |workbench, cx| {
+            let Ok(Ok(content)) = read.await else { return };
+            let _ = workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.provider_reload_generations.get(&key) != Some(&generation) {
+                    return;
+                }
+                let Some(model) = workbench.editors.model(&key.0, &key.1) else { return };
+                if model.is_dirty() {
+                    return;
+                }
+                let text = match content {
+                    Value::String(text) => text,
+                    Value::Array(_) => {
+                        let Ok(bytes) = serde_json::from_value::<Vec<u8>>(content) else { return };
+                        encoding::decode(&bytes, &model.document().encoding)
+                    }
+                    _ => return,
+                };
+                workbench.update_model(&key.0, &key.1, &text, true, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -939,6 +1190,32 @@ fn stat(path: &Path) -> Option<Stat> {
 }
 
 /// The answer of a save that finished without waiting, as a file save does.
+fn unc_save_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
+fn save_disk_path(path: &Path) -> Option<PathBuf> {
+    files::unc::check_unc_access(path).ok()?;
+    path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+}
+
+// Hard links keep distinct canonical paths. On Unix metadata also works for write-only files.
+#[cfg(unix)]
+fn hard_link_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn hard_link_id(path: &Path) -> Option<same_file::Handle> {
+    if unc_save_path(path) {
+        files::unc::check_unc_access(path).ok()?;
+    }
+    same_file::Handle::from_path(path).ok()
+}
+
 pub(super) fn saved_now(mut saved: oneshot::Receiver<bool>) -> Option<bool> {
     saved.try_recv().ok().flatten()
 }

@@ -73,6 +73,8 @@ pub enum ItemActivation {
     #[default]
     First,
     Second,
+    /// `ItemActivation.LAST`: Quick Open Least Recently Used Editor's start at the far end of the list.
+    Last,
 }
 
 /// `Severity` of a validation message.
@@ -91,6 +93,8 @@ pub struct Item {
     /// `IQuickPickItem.id`: what quickPickPin.ts matches pins by when set.
     pub id: Option<String>,
     pub label: String,
+    /// IQuickPickItem.ariaLabel, without the icon markup of the visible label.
+    pub aria_label: Option<Box<str>>,
     pub description: Option<String>,
     pub detail: Option<String>,
     pub always_show: bool,
@@ -131,6 +135,7 @@ impl Default for Item {
             handle: 0,
             id: None,
             label: String::new(),
+            aria_label: None,
             description: None,
             detail: None,
             always_show: false,
@@ -239,6 +244,8 @@ pub struct QuickInput {
     /// Counts the `items` and `activeItems` assignments; each resets the list's scroll unless it is kept.
     pub list_updates: u64,
     pub item_activation: ItemActivation,
+    /// `IPickOptions.contextKey`: a context key that holds while the picker shows (`inRecentFilesPicker`).
+    pub context_key: Option<&'static str>,
     /// `quickNavigate`: the one-chord keybindings whose modifier, released, accepts the active item.
     pub quick_navigate: Vec<Chord>,
     /// The modifiers held at the last change, to tell which one a change released.
@@ -268,6 +275,7 @@ impl QuickInput {
         QuickInput {
             id,
             kind,
+            context_key: None,
             visible: false,
             title: None,
             description: None,
@@ -438,7 +446,7 @@ impl QuickInput {
     /// The title bar text: `getTitle()`, the title with its step.
     pub fn title_text(&self) -> String {
         let steps = match (self.step, self.total_steps) {
-            (Some(step), Some(total)) => format!("{step}/{total}"),
+            (Some(step), Some(total)) => crate::nls::localize_args("vs/platform/quickinput/browser/quickInput#quickInput.steps", "{0}/{1}", &[&step.to_string(), &total.to_string()]),
             (Some(step), None) => step.to_string(),
             _ => String::new(),
         };
@@ -458,8 +466,8 @@ impl QuickInput {
         match self.kind {
             Kind::QuickPick | Kind::Widget => prompt.cloned(),
             Kind::InputBox => Some(match prompt {
-                Some(prompt) => format!("{prompt} (Press 'Enter' to confirm or 'Escape' to cancel)"),
-                None => "Press 'Enter' to confirm your input or 'Escape' to cancel".to_owned(),
+                Some(prompt) => crate::nls::localize_args("vs/platform/quickinput/browser/quickInput#inputModeEntryDescription", "{0} (Press 'Enter' to confirm or 'Escape' to cancel)", &[prompt]),
+                None => crate::nls::localize_key(Some("vs/platform/quickinput/browser/quickInput#inputModeEntry"), "Press 'Enter' to confirm your input or 'Escape' to cancel").into_owned(),
             }),
         }
     }
@@ -636,6 +644,10 @@ impl QuickInput {
                 }
                 ItemActivation::Second => {
                     self.focus(Focus::Second, 0);
+                    self.item_activation = ItemActivation::First;
+                }
+                ItemActivation::Last => {
+                    self.focus(Focus::Last, 0);
                     self.item_activation = ItemActivation::First;
                 }
                 ItemActivation::First if !self.can_select_many => self.try_select_first(),

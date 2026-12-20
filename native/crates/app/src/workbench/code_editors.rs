@@ -20,10 +20,13 @@ pub(super) struct CodeEditors {
     owners: HashMap<u32, u32>,
     /// Those of the other code editors, by group and model id.
     parked: HashMap<(u32, u32), Area>,
+    /// The focused editor's viewport while `with_code_editor` has temporarily swapped another editor into `self.editors.viewport`.
+    swapped_viewport: Option<(u32, Viewport)>,
     /// The unfocused code editors the bodies asked for, by group and model id: each frame draws those of the last.
     wanted: RefCell<HashSet<(u32, u32)>>,
     /// The ones drawn for the body that draws now, by model id.
     drawn: RefCell<HashMap<u32, AnyElement>>,
+    first_heights: RefCell<HashMap<(u32, u32), f32>>,
     /// The code editor whose find widget is `Workbench::find`, and the other code editors' widgets (findController.ts:
     /// a controller and widget per editor).
     find_owner: Option<(u32, Instance)>,
@@ -56,7 +59,10 @@ impl Workbench {
         let group = self.editors.id;
         let Some(focused) = self.editors.active().map(|editor| editor.model_id) else { return };
         let Some(owner) = self.code_editors.owners.insert(group, focused).filter(|owner| *owner != focused) else { return };
-        let incoming = self.code_editors.parked.remove(&(group, focused)).unwrap_or_else(|| self.new_area());
+        let incoming = match self.code_editors.parked.remove(&(group, focused)) {
+            Some(area) => area,
+            None => self.first_area(group, focused),
+        };
         let outgoing = self.swap_area(incoming);
         self.code_editors.parked.insert((group, owner), outgoing);
     }
@@ -88,12 +94,18 @@ impl Workbench {
             return run(self);
         }
         let group = self.editors.id;
-        let area = self.code_editors.parked.remove(&(group, model_id)).unwrap_or_else(|| self.new_area());
+        let focused_id = self.editors.active().map(|editor| editor.model_id);
+        let area = match self.code_editors.parked.remove(&(group, model_id)) {
+            Some(area) => area,
+            None => self.first_area(group, model_id),
+        };
         let focused = self.swap_area(area);
+        self.code_editors.swapped_viewport = focused_id.map(|id| (id, focused.viewport));
         self.editors.drawn = Some(model_id);
         self.find_editor_changed();
         let result = run(self);
         self.editors.drawn = None;
+        self.code_editors.swapped_viewport = None;
         self.find_editor_changed();
         let area = self.swap_area(focused);
         self.code_editors.parked.insert((group, model_id), area);
@@ -147,8 +159,18 @@ impl Workbench {
         Some((self.editors.id, instance))
     }
 
-    /// The viewport unfocused code editor `model_id` of the group was last laid out in.
+    /// The viewport of code editor `model_id` of the active group, whether it owns `self.editors.viewport`,
+    /// is temporarily swapped out by `with_code_editor`, or is parked.
     pub(super) fn code_editor_viewport(&self, model_id: u32) -> Viewport {
+        let owner = self.editors.drawn.or_else(|| self.code_editors.owners.get(&self.editors.id).copied()).or_else(|| self.editors.active().map(|editor| editor.model_id));
+        if owner == Some(model_id) {
+            return self.editors.viewport;
+        }
+        if let Some((swapped_id, viewport)) = self.code_editors.swapped_viewport
+            && swapped_id == model_id
+        {
+            return viewport;
+        }
         self.code_editors.parked.get(&(self.editors.id, model_id)).map_or(self.first_viewport(), |area| area.viewport)
     }
 
@@ -166,6 +188,21 @@ impl Workbench {
 
     fn new_area(&self) -> Area {
         Area { viewport: self.first_viewport(), left: Rc::new(Cell::new(self.text_area_left.get())), bounds: Rc::new(Cell::new(self.text_area_bounds.get())), minimap: None }
+    }
+
+    fn first_area(&mut self, group: u32, model_id: u32) -> Area {
+        let mut area = self.new_area();
+        if let Some(height) = self.code_editors.first_heights.borrow_mut().remove(&(group, model_id)) {
+            area.viewport.height = height;
+        }
+        area
+    }
+
+    pub(super) fn first_code_editor_height(&self, model_id: u32, height: f32) {
+        let key = (self.editors.id, model_id);
+        if !self.code_editors.parked.contains_key(&key) && self.code_editors.owners.get(&key.0) != Some(&model_id) {
+            self.code_editors.first_heights.borrow_mut().insert(key, height);
+        }
     }
 
     fn swap_area(&mut self, area: Area) -> Area {

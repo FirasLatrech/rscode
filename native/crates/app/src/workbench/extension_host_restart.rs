@@ -1,7 +1,11 @@
 //! `workbench.action.restartExtensionHost` and the restart a profile switch needs (`stopExtensionHosts`, then
 //! `startExtensionHosts`): the host is told to terminate, what it registered in the workbench is disposed as each
-//! MainThread* `dispose` does, and a new host starts with the window's current extensions, settings and storage.
+//! MainThread* `dispose` does, and a new host starts with the window's current extensions, settings and storage. A host
+//! that crashes is started again the same way, up to the limit of `CrashTracker`.
 
+use std::time::{Duration, Instant};
+
+use crate::nls::localize_key;
 use config::configuration::Overrides;
 use exthost::WakingSender;
 use exthost::extension_development::ExtensionDevelopment;
@@ -19,12 +23,30 @@ use crate::commands::Outcome;
 use crate::extension_host_start::HostStart;
 use crate::main_thread::HostRequest;
 use crate::markers::ReadOptions;
+use crate::notifications::Severity;
 
+/// abstractExtensionService.ts `ExtensionHostCrashTracker`: the recent crashes of the window's extension hosts.
+#[derive(Default)]
+pub(super) struct CrashTracker {
+    recent: Vec<Instant>,
+}
+
+impl CrashTracker {
+    const TIME_LIMIT: Duration = Duration::from_secs(5 * 60);
+    const CRASH_LIMIT: usize = 3;
+
+    /// `registerCrash`, then `shouldAutomaticallyRestart`.
+    fn register_crash(&mut self, now: Instant) -> bool {
+        self.recent.retain(|crash| now.duration_since(*crash) <= Self::TIME_LIMIT);
+        self.recent.push(now);
+        self.recent.len() < Self::CRASH_LIMIT
+    }
+}
 
 impl Workbench {
     pub(super) fn register_extension_host_commands(&mut self) {
         self.commands.register("workbench.action.restartExtensionHost", |workbench, _, window, cx| {
-            workbench.restart_extension_host("An explicit request", window, cx);
+            workbench.restart_extension_host(&localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#restartExtensionHost.reason"), "An explicit request"), window, cx);
             Outcome::done()
         });
     }
@@ -46,23 +68,23 @@ impl Workbench {
         let mut vetoes = Vec::new();
         // debugService.ts
         if !self.debug.sessions.is_empty() {
-            vetoes.push("A debug session is still running that would terminate.".to_owned());
+            vetoes.push(localize_key(Some("vs/workbench/contrib/debug/browser/debugService#active debug session"), "A debug session is still running that would terminate.").into_owned());
         }
         // mainThreadCustomEditors.ts `MainThreadCustomEditorModel` of an editable document.
         for document in self.webview_panels.custom_editors.documents.iter().filter(|document| document.editable) {
             let name = uri_parts(&document.resource).ok().and_then(|(_, path)| path.file_name().map(|name| name.to_string_lossy().into_owned())).unwrap_or_default();
-            vetoes.push(format!("An extension provided editor for '{name}' is still open that would close otherwise."));
+            vetoes.push(crate::nls::localize_args("vs/workbench/api/browser/mainThreadCustomEditors#vetoExtHostRestart", "An extension provided editor for '{0}' is still open that would close otherwise.", &[&name]));
         }
         // customTextEditorModel.ts
         for panel in self.webview_panels.panels.iter().filter(|panel| panel.editor.is_some()) {
-            vetoes.push(format!("An extension provided text editor for '{}' is still open that would close otherwise.", panel.title));
+            vetoes.push(crate::nls::localize_args("vs/workbench/contrib/customEditor/common/customTextEditorModel#vetoExtHostRestart", "An extension provided text editor for '{0}' is still open that would close otherwise.", &[&panel.title]));
         }
         // notebookEditorInput.ts: a dirty notebook vetoes unless it saves.
         let dirty: Vec<String> = self.host.notebooks.models.iter().filter(|model| model.dirty).map(|model| model.uri_string()).collect();
         let mut saves = Vec::new();
         for key in dirty {
             let name = key.rsplit('/').next().unwrap_or_default();
-            let veto = format!("An extension provided notebook for '{name}' could not be saved.");
+            let veto = crate::nls::localize_args("vs/workbench/contrib/notebook/common/notebookEditorInput#vetoExtHostRestart", "An extension provided notebook for '{0}' could not be saved.", &[name]);
             saves.push((self.save_notebook_editor(&key, cx), veto));
         }
         let reason = reason.to_owned();
@@ -81,12 +103,20 @@ impl Workbench {
             if !reasons.is_empty() {
                 eprintln!("Extension host was not stopped because of veto (stop reason: {reason}, veto reason: {})", reasons.join(", "));
                 let detail = reasons.join("\n -");
-                let Ok(answer) = workbench.update_in(cx, |_, window, cx| crate::dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Warning, "Please confirm restart of extensions.", Some(&detail), &["Restart Anyway", "Cancel"], None, cx)) else { return false };
+                let Ok(answer) = workbench.update_in(cx, |_, window, cx| crate::dialog::show_message_box(window, crate::dialog::InTests::Confirm, PromptLevel::Warning, &localize_key(Some("vs/workbench/services/extensions/common/abstractExtensionService#extensionStopVetoMessage"), "Please confirm restart of extensions."), Some(&detail), &[&localize_key(Some("vs/workbench/services/extensions/common/abstractExtensionService#proceedAnyways"), "Restart Anyway"), &localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], None, cx)) else { return false };
                 if !matches!(answer.await, Ok((0, _))) {
                     return false;
                 }
             }
-            workbench.update(cx, |workbench, cx| workbench.stop_extension_host(cx)).is_ok()
+            let Ok((start, drain)) = workbench.update(cx, |workbench, cx| (workbench.extension_host_starts, workbench.drain_extension_locks(cx))) else { return false };
+            drain.await;
+            workbench.update(cx, |workbench, cx| {
+                if workbench.extension_host_starts != start {
+                    return false;
+                }
+                workbench.stop_extension_host(cx);
+                true
+            }).unwrap_or(false)
         })
     }
 
@@ -105,7 +135,11 @@ impl Workbench {
     }
 
     pub(super) fn stop_extension_host(&mut self, cx: &mut Context<Self>) {
+        self.extension_locks.dispose(cx);
         self.host.stop_extension_host();
+        if let Some(host) = &self.lifecycle.host_shutdown {
+            host.close();
+        }
         self.host.started = false;
         self.host.folder_locations_requested = false;
         // `_doStopExtensionHosts` disposes the host's manager, so its exit is no longer heard (`extension_host_exited`).
@@ -120,6 +154,9 @@ impl Workbench {
         self.folding_providers = Default::default();
         self.scm_extension_host_stopping();
         self.scm.model = Default::default();
+        self.sync_scm_repository_menus();
+        self.refresh_scm_status_entries();
+        self.update_scm_graph(cx);
         self.webview_views = Default::default();
         self.urls.handlers.clear();
         self.urls.openers.clear();
@@ -154,7 +191,16 @@ impl Workbench {
         let disabled = {
             let mut profile = self.profile_storage.lock().unwrap();
             let mut workspace = self.workspace_storage.lock().unwrap();
-            super::extensions_view::disabled_at_startup(&installed, &mut profile, self.folder.is_some().then_some(&mut *workspace), &developed, self.extensions_viewlet.bisect.as_ref(), virtual_workspace.as_ref())
+            super::extensions_view::disabled_at_startup(
+                &installed,
+                &mut profile,
+                self.folder.is_some().then_some(&mut *workspace),
+                &self.extensions_viewlet.disabled_in_env,
+                self.extensions_viewlet.disable_all_in_env,
+                &developed,
+                self.extensions_viewlet.bisect.as_ref(),
+                virtual_workspace.as_ref(),
+            )
         };
         installed.retain(|extension| !disabled.contains(&extension.id));
         if !self.workspace_trust.is_trusted() {
@@ -186,6 +232,7 @@ impl Workbench {
         host.untitled_names_from_content = self.host.untitled_names_from_content;
         host.search_tabs = std::mem::take(&mut self.host.search_tabs);
         host.terminal_tabs = std::mem::take(&mut self.host.terminal_tabs);
+        host.walkthrough_tabs = std::mem::take(&mut self.host.walkthrough_tabs);
         self.host = host;
         self.send_host_changes();
         let development = self.development_without_tests();
@@ -210,7 +257,8 @@ impl Workbench {
 
     /// abstractExtensionService.ts `_onExtensionHostCrashOrExit` of the current host: `_onExtensionHostCrashed` of a
     /// local process host and nativeExtensionService.ts `_onExtensionHostExit` both run `_doStopExtensionHosts` first,
-    /// which disposes what the host registered; then an extension development window closes. A host a restart
+    /// which disposes what the host registered; then an extension development window closes, and any other window
+    /// starts a host again or asks (`extension_host_crashed`). A host a restart
     /// replaced or `stop_extension_host` stopped does not count: upstream disposed its manager, which then fires no exit.
     /// The CLI extension-test branch of `_onExtensionHostExit` (`exit(code)`) is the session thread's own exit.
     pub fn extension_host_exited(&mut self, start: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,9 +267,41 @@ impl Workbench {
         }
         self.stop_extension_host(cx);
         if !self.extension_development {
-            return;
+            return self.extension_host_crashed(window, cx);
         }
         _ = self.execute_command("workbench.action.closeWindow", vec![], window, cx);
+    }
+
+    /// nativeExtensionService.ts `_onExtensionHostCrashed` once the crashed host is stopped: a new host starts, until the
+    /// third crash within 5 minutes asks first, with the choices of a built product.
+    fn extension_host_crashed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension_host_crashes.register_crash(cx.background_executor().now()) {
+            eprintln!("Automatically restarting the extension host.");
+            let status = localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#extensionService.autoRestart"), "The extension host terminated unexpectedly. Restarting...");
+            self.show_status(status.into_owned(), Duration::from_secs(5), window, cx);
+            return self.start_extension_hosts(window, cx);
+        }
+        let message = localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#extensionService.crash"), "Extension host terminated unexpectedly 3 times within the last 5 minutes.");
+        let choices = [
+            localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#startBisect"), "Start Extension Bisect"),
+            localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#restart"), "Restart Extension Host"),
+            localize_key(Some("vs/workbench/services/extensions/electron-browser/nativeExtensionService#learnMore"), "Learn More"),
+        ];
+        let reply = self.prompt_notification(Severity::Error, message, &choices.each_ref().map(|choice| choice.as_ref()));
+        cx.spawn_in(window, async move |workbench, cx| {
+            let Ok(Ok(choice)) = reply.await else { return };
+            let _ = workbench.update_in(cx, |workbench, window, cx| match choice.as_u64() {
+                Some(0) => drop(workbench.execute_command("extension.bisect.start", Vec::new(), window, cx)),
+                Some(1) => {
+                    // `startExtensionHosts` stops a host that was started since, without the vetoes of the command.
+                    workbench.stop_extension_host(cx);
+                    workbench.start_extension_hosts(window, cx);
+                }
+                Some(2) => cx.open_url("https://aka.ms/vscode-extension-bisect"),
+                _ => {}
+            });
+        })
+        .detach();
     }
 
     /// The extension under development without its tests: a restarted host does not run them again.
@@ -232,14 +312,18 @@ impl Workbench {
 }
 
 /// Answers the host requests the session forwards to the workbench, each on the window's thread.
-pub fn serve_host_requests(mut requests: UnboundedReceiver<ForwardedRequest>, reply_sender: WakingSender<(u32, Result<Value, Value>)>, window: &mut Window, cx: &mut Context<Workbench>) {
+pub fn serve_host_requests(start: u32, mut requests: UnboundedReceiver<ForwardedRequest>, reply_sender: WakingSender<(u32, Result<Value, Value>)>, window: &mut Window, cx: &mut Context<Workbench>) {
     cx.spawn_in(window, async move |workbench, cx| {
         while let Some(request) = requests.next().await {
             let req = request.req;
             // A cancellation answers nothing itself; the request it cancels gets its answer. An observed call
             // was answered by the session.
             let cancel = request.method == "$cancel" || req == exthost::session::OBSERVED_REQ;
-            let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx)) else { break };
+            // A stopped host can still have messages in this channel. Its calls must never enter
+            // the replacement host's lock queue or outlive the registrations just disposed.
+            let Ok(Some(outcome)) = workbench.update_in(cx, |workbench, window, cx| {
+                workbench.is_current_host(start).then(|| workbench.handle_host_request(request, window, cx))
+            }) else { break };
             let result = match outcome {
                 _ if cancel => continue,
                 Outcome::Ready(result) => result,

@@ -19,7 +19,7 @@ use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::commands::Outcome;
 use crate::host_sync::SearchTab;
-use crate::editor::{uri_string, ContentChanged, EditReason, OpenEditor, OpenError, Position, Selection, TextDocument, VerticalReveal, char_column, utf16_column, column_x};
+use crate::editor::{uri_string, ContentChanged, EditReason, OpenEditor, OpenError, Position, Selection, TextDocument, VerticalReveal, char_column, utf16_column};
 use crate::search_editor::{
     SearchConfiguration, TextRange, adjacent_match, parse_serialized_search_editor, result_block_lines, search_editor_name, serialize_search_configuration,
     serialize_search_result_for_editor, suggest_file_name,
@@ -125,10 +125,15 @@ impl Workbench {
 
     /// `EditorInput.getName`: "Search: {query}" for a search editor (`SearchEditorInput.getName`), the file name otherwise.
     pub(super) fn editor_name(&self, editor: &crate::editor::OpenEditor) -> String {
-        if editor.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME
-            && let Some(name) = self.interactive_name(&editor.document().path.to_string_lossy())
-        {
-            return name;
+        if editor.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
+            let document = editor.document();
+            let key = document.path.to_string_lossy();
+            if let Some(name) = self.interactive_name(&key) {
+                return name;
+            }
+            if let Some(model) = self.host.notebooks.model(&key) {
+                return crate::notebook::label(&model.uri);
+            }
         }
         match self.search_editors.get(&editor.document().path).filter(|_| editor.document().scheme == SEARCH_EDITOR_SCHEME) {
             Some(search_editor) => search_editor_name(search_editor.backing_file.as_deref(), &search_editor.config.query),
@@ -138,13 +143,14 @@ impl Workbench {
             }
             None if editor.document().scheme == super::extension_editor::EXTENSION_EDITOR_SCHEME => self.extension_editor_name(&editor.document().path),
             None if editor.document().scheme == super::welcome_page::WALKTHROUGH_SCHEME => self.walkthrough_editor_name(&editor.document().path),
-            None if editor.document().scheme == super::disassembly_view::DISASSEMBLY_SCHEME => "Disassembly".into(),
+            None if editor.document().scheme == super::disassembly_view::DISASSEMBLY_SCHEME => crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/disassemblyViewInput#disassemblyInputName"), "Disassembly").into_owned(),
             None if editor.document().scheme == super::terminal_editor::TERMINAL_EDITOR_SCHEME => self.terminal_editor_name(&editor.document().path),
             None if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME => match editor.document().path.to_str() {
-                Some(super::modal_editor_group::SETTINGS_EDITOR_PATH) => "Settings".into(),
-                Some(super::modal_editor_group::PROFILES_EDITOR_PATH) => "Profiles".into(),
-                Some(super::modal_editor_group::WORKSPACE_TRUST_EDITOR_PATH) => "Workspace Trust".into(),
-                _ => "Keyboard Shortcuts".into(),
+                Some(super::modal_editor_group::SETTINGS_EDITOR_PATH) => crate::nls::localize_key(Some("vs/workbench/services/preferences/common/preferencesEditorInput#settingsEditor2InputName"), "Settings").into_owned(),
+                Some(super::modal_editor_group::PROFILES_EDITOR_PATH) => crate::nls::localize_key(Some("vs/workbench/contrib/userDataProfile/browser/userDataProfilesEditor#userDataProfiles"), "Profiles").into_owned(),
+                Some(super::modal_editor_group::WORKSPACE_TRUST_EDITOR_PATH) => crate::nls::localize_key(Some("vs/workbench/services/workspaces/browser/workspaceTrustEditorInput#workspaceTrustEditorInputName"), "Workspace Trust").into_owned(),
+                Some(super::modal_editor_group::APPEARANCE_EDITOR_PATH) => crate::nls::localize_key(Some("vs/workbench/contrib/terminal/browser/terminalActions#editTerminalTabTitle"), "Edit Terminal Tab").into_owned(),
+                _ => crate::nls::localize_key(Some("vs/workbench/services/preferences/browser/keybindingsEditorInput#keybindingsInputName"), "Keyboard Shortcuts").into_owned(),
             },
             None => super::preferences::editor_label(&editor.document())
                 .or_else(|| self.diff_name(editor))
@@ -477,9 +483,9 @@ impl Workbench {
     /// dotted in high contrast.
     pub(super) fn search_editor_line_decorations(&self, editor: &OpenEditor, index: usize, char_width: f32) -> Vec<Div> {
         let Some(search_editor) = self.search_editors.get(&editor.document().path).filter(|_| editor.document().scheme == SEARCH_EDITOR_SCHEME) else { return Vec::new() };
+        let layout = editor.model_text_layout(index);
         let text = &editor.document().lines[index];
-        let tab_size = editor.document().indentation.tab_size;
-        let x = |utf16: usize| column_x(text, char_column(text, utf16 - 1), tab_size) * char_width;
+        let x = |utf16: usize| layout.text_x_at(char_column(text, utf16 - 1)) * char_width;
         let background = self.theme.color("searchEditor.findMatchBackground");
         let border = self.theme.color("searchEditor.findMatchBorder");
         let mut boxes = Vec::new();
@@ -497,6 +503,29 @@ impl Workbench {
             boxes.push(decoration);
         }
         boxes
+    }
+
+    /// searchEditor.css `.hc-black/.hc-light .search-editor-find-match-inline` (1.151.0, #352678): in a high contrast
+    /// theme the matches' text is `editor.findMatchHighlightForeground`; other themes keep the syntax colors.
+    pub(super) fn search_editor_text_styles(&self, editor: &OpenEditor, index: usize, tab_size: usize) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        if !self.theme.kind.is_high_contrast() || editor.document().scheme != SEARCH_EDITOR_SCHEME {
+            return Vec::new();
+        }
+        let Some(search_editor) = self.search_editors.get(&editor.document().path) else { return Vec::new() };
+        let Some(color) = self.theme.color("editor.findMatchHighlightForeground") else { return Vec::new() };
+        let text = &editor.document().lines[index];
+        let byte = |utf16: usize| crate::editor::expand_tabs(&text.chars().take(char_column(text, utf16)).collect::<String>(), tab_size).len();
+        let mut styles: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+        for range in search_editor.match_ranges.iter().filter(|range| range.start_line <= index + 1 && index + 1 <= range.end_line) {
+            let start = if range.start_line == index + 1 { byte(range.start_column - 1) } else { 0 };
+            let end = if range.end_line == index + 1 { byte(range.end_column - 1) } else { byte(utf16_len(text)) };
+            match styles.last_mut() {
+                _ if start >= end => {}
+                Some((last, _)) if start <= last.end => last.end = last.end.max(end),
+                _ => styles.push((start..end, gpui::HighlightStyle::from(color))),
+            }
+        }
+        styles
     }
 
     /// The search editors whose models closed go; the extension host's tabs of the others follow their names and
@@ -616,7 +645,7 @@ impl Workbench {
     pub(super) fn search_editor_mouse_up(&mut self, index: usize, visible: f32, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active().filter(|editor| editor.document().scheme == SEARCH_EDITOR_SCHEME) else { return };
         let line = editor.document().lines[index].clone();
-        let column = crate::editor::column_at_visible(&line, visible, editor.document().indentation.tab_size);
+        let column = editor.column_at_x(index, visible);
         let (file_line, result_line) = (is_file_line(&line), is_result_line(&line));
         let command = match click_count {
             1 if self.setting("search.searchEditor.singleClickBehaviour") == "peekDefinition" && (file_line || result_line) => "editor.action.peekDefinition",

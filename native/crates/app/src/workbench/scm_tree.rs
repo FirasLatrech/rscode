@@ -29,6 +29,13 @@ pub enum TreeRow {
     Resource { index: usize, depth: usize },
 }
 
+/// The view mode settings that shape a group's rows, read once per frame in `scm_changes_pane`.
+pub(super) struct ScmViewMode {
+    pub(super) tree: bool,
+    pub(super) sort_key: String,
+    pub(super) compact: bool,
+}
+
 impl Workbench {
     pub(super) fn register_scm_view_mode_commands(&mut self) {
         for (ids, mode) in [(["workbench.scm.action.setListViewMode", "workbench.scm.action.setListViewModeNavigation"], "list"), (["workbench.scm.action.setTreeViewMode", "workbench.scm.action.setTreeViewModeNavigation"], "tree")] {
@@ -51,7 +58,7 @@ impl Workbench {
 
     /// `ResourceRenderer` of a folder node: twistie, folder icon, the compressed label and `MenuId.SCMResourceFolderContext`
     /// inline on hover and as its context menu, run with the folder's resources (`RepositoryPaneActionRunner`).
-    pub(super) fn scm_folder_row(&self, provider: &Provider, group: &Group, path: PathBuf, label: String, depth: usize, context: Rc<HashMap<String, Value>>, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn scm_folder_row(&self, provider: &Provider, group: &Group, path: PathBuf, label: String, depth: usize, context: Rc<crate::contextkey::KeyContext>, cx: &mut Context<Self>) -> Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
         let key = (provider.handle, group.handle, path);
         let expanded = !self.scm.collapsed_folders.contains(&key);
@@ -101,8 +108,8 @@ impl Workbench {
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground))
             // explorerViewer.ts as the Explorer: a theme without folder icons (Seti) puts the label right after the twistie.
             .children(icon.map(|icon| icon.ml(px(3.))))
-            .child(div().flex_1().min_w_0().ml(px(label_margin)).overflow_hidden().whitespace_nowrap().child(label))
-            .child(div().invisible().group_hover(id, |actions| actions.visible()).child(actions))
+            .child(div().flex_1().min_w_0().ml(px(label_margin)).truncate().child(label))
+            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
             .children(badge)
     }
 
@@ -117,14 +124,98 @@ impl Workbench {
         stored.unwrap_or_else(|| self.setting("scm.defaultViewSortKey").as_str().unwrap_or("path").to_string())
     }
 
-    /// The rows of one group's resources in the current view mode; folders in `collapsed` hide their children.
-    pub(super) fn scm_rows(&self, root: &Path, resources: &[Resource], collapsed: &dyn Fn(&Path) -> bool) -> Vec<TreeRow> {
-        if !self.scm_tree_mode() {
-            return list_rows(resources, &self.scm_sort_key());
-        }
-        let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
-        tree_rows(root, &paths, self.setting("scm.compactFolders") != json!(false), collapsed)
+    /// The view mode settings read once per frame so per-group row lookups do not re-lock storage and settings.
+    pub(super) fn scm_view_mode(&self) -> ScmViewMode {
+        let tree = self.scm_tree_mode();
+        // The sort key orders the list only, and the root and the compaction shape the tree only.
+        let sort_key = if tree { String::new() } else { self.scm_sort_key() };
+        let compact = tree && self.setting("scm.compactFolders") != json!(false);
+        ScmViewMode { tree, sort_key, compact }
     }
+
+    /// The rows of one group's resources in `mode`, every folder expanded; `visible_rows` hides what the
+    /// collapsed folders cover. Built once for each state of the resources and of the settings the rows come from, not
+    /// in every frame: sorting or building the tree of every resource costs time in proportion to the group, while a
+    /// frame draws the few dozen rows in view.
+    pub(super) fn scm_rows(&self, provider: u64, group: &Group, root: &Path, mode: &ScmViewMode) -> Rc<Vec<TreeRow>> {
+        let key = RowsKey { revision: group.revision, tree: mode.tree, sort_key: &mode.sort_key, compact: mode.compact, root: if mode.tree { root } else { Path::new("") } };
+        self.scm.row_cache.borrow_mut().rows((provider, group.handle), &key, || {
+            if !mode.tree {
+                return list_rows(&group.resources, &mode.sort_key);
+            }
+            let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+            tree_rows(root, &paths, mode.compact, &|_| false)
+        })
+    }
+}
+
+/// What the rows of a group come from: they stay as built while all of it is the same.
+struct RowsKey<'a> {
+    revision: u64,
+    tree: bool,
+    sort_key: &'a str,
+    compact: bool,
+    root: &'a Path,
+}
+
+struct CachedRows {
+    revision: u64,
+    tree: bool,
+    sort_key: String,
+    compact: bool,
+    root: PathBuf,
+    rows: Rc<Vec<TreeRow>>,
+}
+
+impl CachedRows {
+    fn matches(&self, key: &RowsKey) -> bool {
+        (self.revision, self.tree, self.compact) == (key.revision, key.tree, key.compact) && self.sort_key == key.sort_key && self.root == key.root
+    }
+}
+
+/// The rows of each group as `ScmView` last built them, by provider and group handle.
+#[derive(Default)]
+pub struct RowCache {
+    groups: HashMap<(u64, u64), CachedRows>,
+}
+
+impl RowCache {
+    /// The rows cached for `group` when they come from `key`, else what `build` returns, which is then cached.
+    fn rows(&mut self, group: (u64, u64), key: &RowsKey, build: impl FnOnce() -> Vec<TreeRow>) -> Rc<Vec<TreeRow>> {
+        if let Some(cached) = self.groups.get(&group).filter(|cached| cached.matches(key)) {
+            return cached.rows.clone();
+        }
+        let rows = Rc::new(build());
+        let cached = CachedRows { revision: key.revision, tree: key.tree, sort_key: key.sort_key.to_string(), compact: key.compact, root: key.root.to_path_buf(), rows: rows.clone() };
+        self.groups.insert(group, cached);
+        rows
+    }
+
+    /// Drops the rows of the groups `shown` rejects, so those of an unregistered or hidden repository do not stay.
+    pub(super) fn retain(&mut self, shown: impl Fn(u64, u64) -> bool) {
+        self.groups.retain(|(provider, group), _| shown(*provider, *group));
+    }
+}
+
+/// The rows of a fully expanded `rows` that show when the folders `collapsed` is true for hide their children: the
+/// deeper rows that follow such a folder. The same rows as `tree_rows` builds with the folders collapsed.
+pub fn visible_rows<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> bool) -> impl Iterator<Item = &'a TreeRow> {
+    let mut hidden_below: Option<usize> = None;
+    rows.iter().filter(move |row| {
+        let (TreeRow::Folder { depth, .. } | TreeRow::Resource { depth, .. }) = row;
+        if let Some(folder_depth) = hidden_below {
+            if *depth > folder_depth {
+                return false;
+            }
+            hidden_below = None;
+        }
+        if let TreeRow::Folder { path, .. } = row
+            && collapsed(path)
+        {
+            hidden_below = Some(*depth);
+        }
+        true
+    })
 }
 
 fn resource_path(resource: &Resource) -> PathBuf {
@@ -269,6 +360,15 @@ mod tests {
         assert_eq!(collapsed.len(), 5);
     }
 
+    /// resourceTree.test.ts: deleting a child does not remove a folder that has its own element.
+    #[test]
+    fn deleting_the_last_child_keeps_the_parent_resource() {
+        let paths: Vec<_> = resources(&["a/foo", "a/foo/x/file.txt", "b/bar.txt"]).iter().map(resource_path).collect();
+        let rows = |paths: &[PathBuf]| tree_rows(Path::new("/r"), paths, false, &|_| false);
+        assert!(rows(&paths).contains(&TreeRow::Resource { index: 1, depth: 3 }));
+        assert_eq!(rows(&paths[..1]), [TreeRow::Folder { path: "a".into(), label: "a".into(), depth: 0 }, TreeRow::Resource { index: 0, depth: 1 }]);
+    }
+
     /// A folder row's actions get `ResourceTree.collect` of its node: depth first in insertion order.
     #[test]
     fn a_folder_collects_its_resources_depth_first() {
@@ -284,5 +384,68 @@ mod tests {
         let order = |rows: Vec<TreeRow>| rows.into_iter().map(|row| match row { TreeRow::Resource { index, .. } => index, TreeRow::Folder { .. } => usize::MAX }).collect::<Vec<_>>();
         assert_eq!(order(list_rows(&resources, "path")), [1, 2, 0]);
         assert_eq!(order(list_rows(&resources, "name")), [0, 1, 2]);
+    }
+
+    /// Every set of collapsed folders, each with and without compaction: hiding the rows under them in the fully
+    /// expanded rows is `tree_rows` with those folders collapsed.
+    #[test]
+    fn collapsing_folders_hides_the_rows_under_them_as_the_tree_does() {
+        let resources = resources(&["b.txt", "src/deep/x.ts", "src/deep/y.ts", "a.txt", "lib/one.ts", "lib/sub/two.ts", "lib/sub/more/three.ts", "lib/sub/more/four.ts", "lib/z.ts"]);
+        let paths: Vec<PathBuf> = resources.iter().map(resource_path).collect();
+        for compact in [true, false] {
+            let expanded = tree_rows(Path::new("/r"), &paths, compact, &|_| false);
+            let folders: Vec<PathBuf> = expanded.iter().filter_map(|row| if let TreeRow::Folder { path, .. } = row { Some(path.clone()) } else { None }).collect();
+            assert!(folders.len() >= 4, "the fixture has nested folders: {folders:?}");
+            // Each of the 2^n sets of collapsed folders.
+            for set in 0..1u32 << folders.len() {
+                let collapsed = |path: &Path| folders.iter().position(|folder| folder == path).is_some_and(|bit| set >> bit & 1 == 1);
+                let hidden: Vec<TreeRow> = visible_rows(&expanded, &collapsed).cloned().collect();
+                assert_eq!(hidden, tree_rows(Path::new("/r"), &paths, compact, &collapsed), "compact {compact}, collapsed set {set:b}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_shows_every_row_whatever_is_collapsed() {
+        let resources = resources(&["z/a.txt", "b.txt"]);
+        let rows = list_rows(&resources, "path");
+        assert_eq!(visible_rows(&rows, &|_| true).count(), 2);
+    }
+
+    fn rows_key<'a>(revision: u64, tree: bool, sort_key: &'a str, root: &'a Path) -> RowsKey<'a> {
+        RowsKey { revision, tree, sort_key, compact: true, root }
+    }
+
+    #[test]
+    fn the_rows_are_built_again_only_when_what_they_come_from_changes() {
+        let mut cache = RowCache::default();
+        let builds = std::cell::Cell::new(0);
+        let rows = |cache: &mut RowCache, group, key: &RowsKey| {
+            cache.rows(group, key, || {
+                builds.set(builds.get() + 1);
+                vec![TreeRow::Resource { index: builds.get(), depth: 0 }]
+            })
+        };
+        let root = Path::new("/r");
+        let first = rows(&mut cache, (1, 1), &rows_key(1, false, "path", root));
+        assert_eq!(builds.get(), 1);
+        // The same state, as in every frame that follows.
+        for _ in 0..100 {
+            assert!(Rc::ptr_eq(&first, &rows(&mut cache, (1, 1), &rows_key(1, false, "path", root))));
+        }
+        assert_eq!(builds.get(), 1);
+        // Another group has its own rows.
+        rows(&mut cache, (1, 2), &rows_key(1, false, "path", root));
+        assert_eq!(builds.get(), 2);
+        // Resources that changed, the sort key, the view mode and the root each build them again.
+        rows(&mut cache, (1, 1), &rows_key(2, false, "path", root));
+        rows(&mut cache, (1, 1), &rows_key(2, false, "name", root));
+        rows(&mut cache, (1, 1), &rows_key(2, true, "", root));
+        rows(&mut cache, (1, 1), &rows_key(2, true, "", Path::new("/other")));
+        assert_eq!(builds.get(), 6);
+        // A group that is no longer shown is dropped, and built again when it shows.
+        cache.retain(|_, group| group == 1);
+        rows(&mut cache, (1, 2), &rows_key(1, false, "path", root));
+        assert_eq!(builds.get(), 7);
     }
 }

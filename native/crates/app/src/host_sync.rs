@@ -25,6 +25,7 @@ use crate::editor::{ContentChanged, EditReason, EditorGroup, OpenEditor, Positio
 use crate::notebook::{CELL_SCHEME, NOTEBOOK_EDITOR_SCHEME};
 use crate::theme::ThemeKind;
 use crate::workbench::terminal_editor::TERMINAL_EDITOR_SCHEME;
+use crate::workbench::welcome_page::{GETTING_STARTED_PATH, WALKTHROUGH_SCHEME, is_getting_started_page};
 
 #[derive(Debug)]
 pub struct HostMessage {
@@ -121,6 +122,9 @@ pub struct HostSync {
     pub terminal_tabs: HashMap<PathBuf, String>,
     /// The webview panels' tabs by their editor's path; no text model backs them.
     pub webview_tabs: HashMap<PathBuf, WebviewTab>,
+    /// The Welcome page's and the Editor Playground's titles by their editor's path (`GettingStartedInput.getName`,
+    /// editorWalkThrough.ts `inputOptions.name`); no text model backs them.
+    pub walkthrough_tabs: HashMap<PathBuf, String>,
     activations: HashMap<String, Activation>,
     /// The activation events the running extensions declare (`ExtensionDescriptionRegistry`'s activation map).
     pub activation_events: HashSet<String>,
@@ -146,12 +150,17 @@ const TAB_CLOSE: u8 = 1;
 const TAB_UPDATE: u8 = 2;
 const TAB_MOVE: u8 = 3;
 
+/// gettingStartedInput.ts `gettingStartedInputTypeId`, also its editor id.
+const GETTING_STARTED_INPUT: &str = "workbench.editors.gettingStartedInput";
+/// editorWalkThrough.ts `typeId`.
+const WALK_THROUGH_INPUT: &str = "workbench.editors.walkThroughInput";
+
 /// The one editor group's code editor widget; it is reused for every model the group shows.
 const CODE_EDITOR_ID: &str = "vs.editor.ICodeEditor:1";
 
 impl HostSync {
     pub fn new(sender: impl Into<WakingSender<HostMessage>>) -> Self {
-        HostSync { sender: sender.into(), documents: Vec::new(), readonly_documents: HashSet::new(), editors: Vec::new(), editor_positions: serde_json::Map::new(), editor_options: HashMap::new(), active_editor: None, visible_lines: None, tabs: vec![(0, Vec::new())], active_group: 0, search_tabs: HashMap::new(), terminal_tabs: HashMap::new(), webview_tabs: HashMap::new(), activations: HashMap::new(), activation_events: HashSet::new(), installed_extensions_registered: false, started: false, configuration_scopes: false, untitled_names_from_content: true, notebooks: Default::default(), folder_locations_requested: false }
+        HostSync { sender: sender.into(), documents: Vec::new(), readonly_documents: HashSet::new(), editors: Vec::new(), editor_positions: serde_json::Map::new(), editor_options: HashMap::new(), active_editor: None, visible_lines: None, tabs: vec![(0, Vec::new())], active_group: 0, search_tabs: HashMap::new(), terminal_tabs: HashMap::new(), webview_tabs: HashMap::new(), walkthrough_tabs: HashMap::new(), activations: HashMap::new(), activation_events: HashSet::new(), installed_extensions_registered: false, started: false, configuration_scopes: false, untitled_names_from_content: true, notebooks: Default::default(), folder_locations_requested: false }
     }
 
     pub fn editor_ids(&self) -> &[String] {
@@ -162,18 +171,13 @@ impl HostSync {
     /// and editor delta, the options that changed, then the tab model. `options` are a text editor's
     /// `ITextEditorConfiguration` as the workbench draws it (`options`); `readonly` is `isDocumentReadonly`, asked of added documents only.
     pub fn send_changes(&mut self, group: &EditorGroup, options: &dyn Fn(&OpenEditor) -> Value, readonly: &dyn Fn(&OpenEditor) -> bool) {
-        let open: Vec<&OpenEditor> = group.all_editors().filter(|editor| self.is_document(editor)).collect();
-        let mut added: Vec<&OpenEditor> = open.iter().copied().filter(|editor| !self.documents.iter().any(|(uri, _)| *uri == editor.document().uri_string())).collect();
+        let open: Vec<(&OpenEditor, String)> = group.all_editors().filter(|editor| self.is_document(editor)).map(|editor| (editor, editor.document().uri_string())).collect();
+        let known: HashSet<&str> = self.documents.iter().map(|(uri, _)| uri.as_str()).collect();
         // Editors of one model in several groups are one document.
-        let mut seen = Vec::new();
-        added.retain(|editor| {
-            let uri = editor.document().uri_string();
-            let new = !seen.contains(&uri);
-            seen.push(uri);
-            new
-        });
-        let removed: Vec<(String, Value)> =
-            self.documents.iter().filter(|(uri, _)| !open.iter().any(|editor| editor.document().uri_string() == *uri)).cloned().collect();
+        let mut seen = HashSet::new();
+        let added: Vec<&OpenEditor> = open.iter().filter(|(_, uri)| !known.contains(uri.as_str()) && seen.insert(uri.as_str())).map(|(editor, _)| *editor).collect();
+        let open_uris: HashSet<&str> = open.iter().map(|(_, uri)| uri.as_str()).collect();
+        let removed: Vec<(String, Value)> = self.documents.iter().filter(|(uri, _)| !open_uris.contains(uri.as_str())).cloned().collect();
         for editor in &added {
             for event in [format!("onLanguage:{}", editor.document().language_id), "onLanguage".to_string()] {
                 // `activate_by_event`, inlined: `is_text` still borrows `self.webview_tabs`.
@@ -338,6 +342,12 @@ impl HostSync {
 
     /// The text of `editor`, shown or a model without an editor, changed: the change, then the dirty state and tabs when it flipped, the tabs also for an untitled model.
     pub fn send_model_change(&mut self, group: &EditorGroup, editor: &OpenEditor, change: &ContentChanged) {
+        if editor.document().too_large_for_syncing {
+            if editor.is_dirty() != change.was_dirty || editor.document().scheme == "untitled" {
+                self.send_tabs(group);
+            }
+            return;
+        }
         let document = &editor.document();
         let uri = document.uri();
         let changes: Vec<Value> = change
@@ -384,7 +394,7 @@ impl HostSync {
         let was_dirty = model.dirty;
         let event = model.cell_content_changed(index);
         let uri = model.uri.clone();
-        self.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ exthost::rpc::WITH_BUFFERS_KEY: event }), json!(true), Value::Null]);
+        self.send("ExtHostNotebookDocuments", "$acceptModelChanged", vec![uri.clone(), json!({ exthost::rpc::WITH_BUFFERS_KEY: event }), json!(true), exthost::rpc::undefined()]);
         if !was_dirty {
             self.send("ExtHostNotebookDocuments", "$acceptDirtyStateChanged", vec![uri, json!(true)]);
         }
@@ -394,6 +404,9 @@ impl HostSync {
     pub fn send_saved(&mut self, group: &EditorGroup, editor: &OpenEditor, was_dirty: bool) {
         if was_dirty {
             self.send_dirty_state(group, editor, false);
+        }
+        if editor.document().too_large_for_syncing {
+            return;
         }
         self.send("ExtHostDocuments", "$acceptModelSaved", vec![editor.document().uri()]);
     }
@@ -407,7 +420,7 @@ impl HostSync {
     /// mainThreadDocuments.ts `_updateReadonlyState` of each document the host has: `$acceptReadonlyStateChanged`
     /// where `readonly` (`isDocumentReadonly`) differs from what the host was told.
     pub fn send_readonly_states(&mut self, group: &EditorGroup, readonly: &dyn Fn(&OpenEditor) -> bool) {
-        for editor in group.all_editors() {
+        for editor in group.all_editors().filter(|editor| !editor.document().too_large_for_syncing) {
             let uri = editor.document().uri_string();
             let is_readonly = readonly(editor);
             if is_readonly == self.readonly_documents.contains(&uri) {
@@ -424,6 +437,9 @@ impl HostSync {
 
     /// The dirty state of `editor` flipped without a text change, then the tabs that show it.
     pub fn send_dirty_state(&mut self, group: &EditorGroup, editor: &OpenEditor, dirty: bool) {
+        if editor.document().too_large_for_syncing {
+            return self.send_tabs(group);
+        }
         self.send("ExtHostDocuments", "$acceptDirtyStateChanged", vec![editor.document().uri(), json!(dirty)]);
         self.send_tabs(group);
     }
@@ -675,11 +691,17 @@ impl HostSync {
 /// `TextEditorSnapshot.id`: the code editor's id and the model's id.
 /// mainThreadDocumentsAndEditors.ts: a comment's reply editor is `isSimpleWidget`, its model a document but no text editor.
 /// An editor placeholder resolved no text model (textFileEditor.ts `handleSetInputError`).
+/// Nor do the Welcome page and the Editor Playground: `GettingStartedInput` is a plain `EditorInput`, and
+/// `WalkThroughInput.resolve` reads its page as a string (`moduleToContent`), where only the `walkThroughSnippet`
+/// code blocks are text models. An extension that took the Welcome page for a document resolved its folder to `/`
+/// (rscode#535).
 fn is_entry(editor: &OpenEditor) -> bool {
-    matches!(editor.document().scheme.as_str(), DIFF_EDITOR_SCHEME | MULTI_DIFF_EDITOR_SCHEME | crate::merge_editor::MERGE_EDITOR_SCHEME | NOTEBOOK_EDITOR_SCHEME | TERMINAL_EDITOR_SCHEME | crate::workbench::modal_editor_group::PREFERENCES_EDITOR_SCHEME) || editor.document().open_error.is_some()
+    editor.document().too_large_for_syncing || matches!(editor.document().scheme.as_str(), WALKTHROUGH_SCHEME | DIFF_EDITOR_SCHEME | MULTI_DIFF_EDITOR_SCHEME | crate::merge_editor::MERGE_EDITOR_SCHEME | NOTEBOOK_EDITOR_SCHEME | TERMINAL_EDITOR_SCHEME | crate::workbench::modal_editor_group::PREFERENCES_EDITOR_SCHEME) || editor.document().open_error.is_some()
 }
+/// An editor the host has no `TextEditor` for: a comment input, a model over the sync limit, the Welcome page and the
+/// Editor Playground (`is_entry`).
 fn is_not_host_editor(editor: &OpenEditor) -> bool {
-    editor.document().scheme == crate::workbench::comments::INPUT_SCHEME
+    matches!(editor.document().scheme.as_str(), crate::workbench::comments::INPUT_SCHEME | WALKTHROUGH_SCHEME) || editor.document().too_large_for_syncing
 }
 
 pub fn snapshot_id(editor: &OpenEditor) -> String {
@@ -769,6 +791,14 @@ fn utf16_len(text: &str) -> usize {
 
 /// The tab's id in `$acceptTabOperation`, which `$moveTab` and `$closeTab` name a tab by.
 pub fn tab_id(group: u32, editor: &OpenEditor) -> String {
+    // `_generateTabId`: `${groupId}~${editorId}-${typeId}-${resource} `. `GettingStartedInput` is its own editor id,
+    // with `GettingStartedInput.RESOURCE`; `WalkThroughInput` has none (`EditorInput.editorId`).
+    if editor.document().scheme == WALKTHROUGH_SCHEME {
+        if is_getting_started_page(&editor.document()) {
+            return format!("{group}~{GETTING_STARTED_INPUT}-{GETTING_STARTED_INPUT}-{WALKTHROUGH_SCHEME}://{GETTING_STARTED_PATH} ");
+        }
+        return format!("{group}~undefined-{WALK_THROUGH_INPUT}-{} ", editor.document().uri_string());
+    }
     // Every scheme the file service reads opens as a file editor input; untitled text has its own.
     let type_id = if editor.document().scheme == "untitled" { "workbench.editors.untitledEditorInput" } else { "workbench.editors.files.fileEditorInput" };
     format!("{group}~default-{type_id}-{} ", editor.document().uri_string())
@@ -799,6 +829,18 @@ fn tab_dto(group: u32, editor: &OpenEditor, active: bool, sync: &HostSync) -> Va
         tab["label"] = json!(search.label);
         tab["input"] = json!({ "kind": 0 });
         tab["editorId"] = json!(type_id);
+    }
+    // mainThreadEditorTabs.ts `_editorInputToDto`: the Welcome page and the Editor Playground are TabInputKind.UnknownInput.
+    if editor.document().scheme == WALKTHROUGH_SCHEME {
+        tab["input"] = json!({ "kind": 0 });
+        if is_getting_started_page(&editor.document()) {
+            tab["editorId"] = json!(GETTING_STARTED_INPUT);
+        } else if let Some(tab) = tab.as_object_mut() {
+            tab.remove("editorId");
+        }
+        if let Some(title) = sync.walkthrough_tabs.get(&editor.document().path) {
+            tab["label"] = json!(title);
+        }
     }
     // mainThreadEditorTabs.ts: TabInputKind.TerminalEditorInput.
     if let Some(title) = sync.terminal_tabs.get(&editor.document().path).filter(|_| editor.document().scheme == TERMINAL_EDITOR_SCHEME) {
@@ -912,6 +954,7 @@ mod tests {
             word_pattern: None,
             block_comment: None,
             too_large_for_tokenization: false,
+            too_large_for_syncing: false,
             open_error: None,
             tokens: Default::default(),
         }
@@ -938,7 +981,7 @@ mod tests {
         let (sender, receiver) = channel();
         let mut sync = HostSync::new(sender);
         let mut group = EditorGroup::default();
-        group.viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: 18., sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12. };
+        group.viewport = Viewport { width: 400., height: 360., char_width: 7.2, line_height: 18., sticky_scroll_lines: 5, top_whitespace: 0., stop_rendering_line_after: None, vertical_scrollbar_width: 14., horizontal_scrollbar_height: 12., scroll_beyond_last_line: true };
 
         group.open(document("/w/a b.txt", "plaintext"), false);
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
@@ -986,6 +1029,64 @@ mod tests {
         let delta = &drain(&receiver)[0].args[0];
         assert_eq!(delta["newActiveEditor"], Value::Null);
         assert!(delta.get("addedEditors").is_none());
+    }
+
+    /// rscode#535: an extension resolved `..` of the Welcome page's URI and asked for a recursive watch of the
+    /// filesystem root, because the page reached it as a document.
+    #[test]
+    fn the_welcome_page_is_no_document_and_no_text_editor() {
+        let (sender, receiver) = channel();
+        let mut sync = HostSync::new(sender);
+        let mut group = EditorGroup::default();
+        let mut welcome = document("vscode_getting_started_page", "plaintext");
+        welcome.scheme = crate::workbench::welcome_page::WALKTHROUGH_SCHEME.into();
+        group.open(welcome, false);
+        sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
+        let sent = drain(&receiver);
+        let methods: Vec<_> = sent.iter().map(|message| message.method).collect();
+        // Its tab reaches the host (mainThreadEditorTabs.ts), its document and its editor do not, so no language
+        // activation and no delta are sent either.
+        assert_eq!(methods, ["$acceptTabOperation"]);
+    }
+
+    /// model.ts `shouldSynchronizeModel`: a model over the sync limit never reaches the host, nor its editor, its
+    /// cursor, saves or dirty state; its tab still does.
+    #[test]
+    fn a_model_over_the_sync_limit_stays_out_of_the_host() {
+        let (sender, receiver) = channel();
+        let mut sync = HostSync::new(sender);
+        let mut group = EditorGroup::default();
+        group.open(TextDocument { too_large_for_syncing: true, ..document("/w/huge.log", "log") }, false);
+        sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
+        let methods: Vec<_> = drain(&receiver).iter().map(|message| message.method).collect();
+        assert_eq!(methods, ["$acceptTabOperation"]);
+        assert!(!sync.has_document(group.active().unwrap()));
+        sync.send_selection(group.active().unwrap(), "keyboard");
+        sync.send_saved(&group, group.active().unwrap(), false);
+        assert!(drain(&receiver).is_empty());
+
+        let change = group.active_mut().unwrap().type_text("!").unwrap();
+        sync.send_model_change(&group, group.active().unwrap(), &change);
+        let sent = drain(&receiver);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].method, "$acceptTabOperation");
+        assert_eq!(sent[0].args[0]["tabDto"]["isDirty"], true);
+
+        // A small file opened beside it is synced as before.
+        group.open(document("/w/small.log", "log"), false);
+        sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
+        let sent = drain(&receiver);
+        let delta = &sent.iter().find(|message| message.method == "$acceptDocumentsAndEditorsDelta").unwrap().args[0];
+        assert_eq!(delta["addedDocuments"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["addedDocuments"][0]["uri"]["path"], "/w/small.log");
+    }
+
+    #[test]
+    fn the_sync_limit_is_50_mb_of_utf16_units() {
+        assert!(!crate::editor::too_large_for_syncing(&"a".repeat(50 * 1024 * 1024)));
+        assert!(crate::editor::too_large_for_syncing(&"a".repeat(50 * 1024 * 1024 + 1)));
+        // 3 UTF-8 bytes, one UTF-16 unit each: 60 MB of bytes, 20 M units.
+        assert!(!crate::editor::too_large_for_syncing(&"日".repeat(20 * 1024 * 1024)));
     }
 
     #[test]
@@ -1084,7 +1185,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("code-gpui-live-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("src")).unwrap();
         std::fs::write(folder.join("src/main.ts"), "export const answer = 42;\n").unwrap();
-        // Built extensions, as main.rs reads them; port/tools/pixel-check points this at the reference checkout.
+        // Built extensions, as main.rs reads them; port/tools/ui/pixel-check points this at the reference checkout.
         let extensions_dir = std::env::var_os("VSCODE_GPUI_EXTENSIONS").map(PathBuf::from).unwrap_or_else(|| app_root.join("extensions"));
         let extensions = scan_builtin_extensions(&extensions_dir).unwrap();
         let user_data = folder.join(".user-data");

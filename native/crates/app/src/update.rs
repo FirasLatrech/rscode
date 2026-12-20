@@ -150,7 +150,10 @@ pub fn parse_feed(feed_url: &str, status: u16, body: &[u8], build: &Build) -> an
 
 /// GETs the feed through curl (redirects followed, as a GitHub `releases/latest/download` URL needs): status and body.
 pub fn fetch_feed(url: &str) -> anyhow::Result<(u16, Vec<u8>)> {
-    let output = std::process::Command::new(CURL).args(["-sSL", "--max-time", "30", "-w", "\n%{http_code}", url]).output()?;
+    let mut command = Command::new(CURL);
+    command.args(["-sSL", "--max-time", "30", "-w", "\n%{http_code}", url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut command)?;
+    let output = curl.wait_with_output()?;
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -517,7 +520,9 @@ async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, 
     std::fs::create_dir_all(&staging)?;
     let name = if cfg!(windows) { format!("{}Setup-{}.exe", crate::product::name_short(), update.version) } else { "update.zip".to_owned() };
     let (zip, headers) = (staging.join(name), staging.join("headers"));
-    let mut curl = Command::new(CURL).args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg(&update.url).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut command = Command::new(CURL);
+    command.args(["-fsSL", "--max-time", "3600", "-D"]).arg(&headers).arg("-o").arg(&zip).arg(&update.url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let (mut curl, _job) = exthost::BackgroundJob::spawn_leaf(&mut command)?;
     let status = loop {
         cx.background_executor().timer(PROGRESS_INTERVAL).await;
         if let Some(status) = curl.try_wait()? {
@@ -542,9 +547,16 @@ async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, 
     cx.background_spawn(async move { install::verify_download(&zip, &sha256hash, &staging, &bundle) }).await
 }
 
-/// The last `Content-Length` of curl's header dump (each redirect adds a response).
+/// Only the last complete, successful response can give the download size while curl is writing headers.
 fn content_length(headers: &str) -> Option<u64> {
-    headers.lines().filter_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))).last()?.1.trim().parse().ok()
+    let complete = headers.strip_suffix("\r\n\r\n").or_else(|| headers.strip_suffix("\n\n"))?;
+    let mut response = complete.strip_prefix("HTTP/")?.rsplit("\nHTTP/").next()?.lines();
+    let status = response.next()?.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let (_, value) = response.take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(':')).filter(|(name, _)| name.eq_ignore_ascii_case("content-length")).last()?;
+    value.trim().parse().ok()
 }
 
 #[cfg(test)]

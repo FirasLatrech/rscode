@@ -11,7 +11,7 @@ use super::editor_message::horizontal_in_page;
 use super::suggest_controller::InsertFlags;
 use super::editor_options::{SUGGEST_FONT_SIZE, SUGGEST_LINE_HEIGHT};
 use super::editor_view::font_info::EditorFont;
-use crate::editor::{OpenEditor, Position, column_x};
+use crate::editor::{OpenEditor, Position};
 use crate::filters::create_matches;
 use crate::keybindings;
 use crate::menus::{MenuAction, MenuId, menu_group_actions};
@@ -44,6 +44,16 @@ pub(super) enum State {
     Empty,
     Open,
     Frozen,
+}
+
+impl State {
+    fn message(self) -> Option<String> {
+        Some(match self {
+            Self::Loading => crate::nls::localize_key(Some("vs/editor/contrib/suggest/browser/suggestWidget#suggestWidget.loading"), "Loading..."),
+            Self::Empty => crate::nls::localize_key(Some("vs/editor/contrib/suggest/browser/suggestWidget#suggestWidget.noSuggestions"), "No suggestions."),
+            _ => return None,
+        }.into_owned())
+    }
 }
 
 #[derive(Default)]
@@ -320,7 +330,7 @@ impl Workbench {
     }
 
     /// The suggest context keys of suggest.ts `Context` and the controller.
-    pub(super) fn suggest_context(&self, context: &mut std::collections::HashMap<String, Value>) {
+    pub(super) fn suggest_context(&self, context: &mut crate::contextkey::KeyContext) {
         let Some(editor) = self.editors.active() else { return };
         let uri = editor.document().uri();
         let candidate = crate::language_features::Candidate { uri: &uri, language: &editor.document().language_id };
@@ -378,8 +388,8 @@ impl Workbench {
         if self.suggest.session.as_ref().is_none_or(|session| session.model_id != editor.model_id) || editor.folding.is_hidden(position.line) {
             return None;
         }
-        let text = editor.document().lines.get(position.line)?.clone();
-        let left = column_x(&text, position.column, editor.document().indentation.tab_size) * char_width - editor.scroll.left + content_left;
+        editor.document().lines.get(position.line)?;
+        let left = editor.column_x_of(position.line, position.column) * char_width - editor.scroll.left + content_left;
         let line_top = editor.line_top(editor.view_line(position.line), self.editors.viewport) - editor.scroll.top;
         let editor_bounds = self.text_area_bounds.get();
         let window_size = window.viewport_size().map(f32::from);
@@ -387,7 +397,8 @@ impl Workbench {
         let item_height = font.line_height;
         let editor_line_height = self.editors.viewport.line_height;
         let count = self.suggest_items().len();
-        let message = matches!(state, State::Loading | State::Empty);
+        let text = state.message();
+        let message = text.is_some();
         let status_bar_height = if !message && self.suggest_setting(editor, "editor.suggest.showStatusBar") == Value::Bool(true) { item_height } else { 0. };
         let cursor_bottom = editor_bounds.origin.y + line_top + editor_line_height;
         let space_below = window_size.height - cursor_bottom - VERTICAL_PADDING;
@@ -443,8 +454,7 @@ impl Workbench {
                 // `box-shadow: 0 2px 8px var(--vscode-widget-shadow)`; GPUI's blur radius is half the CSS blur.
                 widget.shadow(vec![BoxShadow { color: self.color("widget.shadow").into(), offset: point(px(0.), px(2.)), blur_radius: px(4.), spread_radius: px(0.), inset: false }])
             });
-        if message {
-            let text = if state == State::Loading { "Loading..." } else { "No suggestions." };
+        if let Some(text) = text {
             widget = widget.flex_row().items_center().child(div().pl(px(22.)).child(text));
         } else {
             widget = widget.child(self.suggest_rows(font, height - 2. - status_bar_height, status_bar_height > 0., cx));

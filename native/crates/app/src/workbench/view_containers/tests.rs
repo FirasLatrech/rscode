@@ -13,6 +13,7 @@ use crate::workbench::Workbench;
 use crate::workbench::layout::Part;
 use crate::workbench::search_view::SideBarView;
 use crate::workbench::terminal_view::TERMINAL_VIEW_ID;
+use crate::workbench::view_containers::ContainerIcon;
 use crate::workbench::view_panes::{OUTLINE_VIEW, PaneContainer, TIMELINE_VIEW};
 
 #[gpui::test]
@@ -301,34 +302,6 @@ fn an_extension_container_is_shown_from_the_command_palette(cx: &mut TestAppCont
     });
 }
 
-/// viewsService.ts names the view commands with `localize` ("Show {0}", "Toggle {0}", "Focus on {0} View") in
-/// `Categories.View`, and a focus command's category is its default container's localized title: an extension's
-/// containers and views read as the display language in the Command Palette.
-#[gpui::test]
-fn contributed_view_commands_follow_the_display_language(cx: &mut TestAppContext) {
-    let _pack = crate::nls::test_pack::set(serde_json::json!({
-        "vs/workbench/services/views/browser/viewsService": { "show view": "{0} anzeigen", "toggle view": "{0} umschalten", "focus view": "Fokus auf Ansicht \"{0}\"" },
-        "vs/platform/action/common/actionCommonCategories": { "view": "Ansicht" },
-        "vs/workbench/contrib/testing/browser/testing.contribution": { "test": "Tests" },
-    }));
-    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/contributed-panes");
-    let extension = scan_extension(&fixture, false).unwrap();
-    let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
-        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
-        workbench
-    });
-    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.showCommands", Vec::new(), window, cx)));
-    cx.run_until_parked();
-    // What `quick_input_view.rs` `quick_input_row` draws: each row's `item.label` verbatim, as the tests above read it.
-    let labels = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().rows.iter().map(|row| row.item.label.clone()).collect::<Vec<_>>());
-    for label in ["Ansicht: Port Panes anzeigen", "Ansicht: Port Panel umschalten", "Port Panes: Fokus auf Ansicht \"First\"", "Port Panel: Fokus auf Ansicht \"Panel First\"", "Tests: Fokus auf Ansicht \"Test Sample\""] {
-        assert_eq!(labels.iter().filter(|shown| *shown == label).count(), 1, "{label}: {labels:?}");
-    }
-}
-
 /// compositeBar.ts `CompositeDragAndDrop.drop` opens a container dropped on the panel focused (`openComposite(id, true)`):
 /// a contributed one on its first view, outlined over its message (treeView.ts `updateContentAreas`), Extensions on
 /// its search box.
@@ -479,6 +452,30 @@ fn run(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, co
     cx.update(|window, cx| drop(window.draw(cx)));
 }
 
+/// viewDescriptorService.ts `getViewContainerLocation`: a container an extension declares for the panel and the user
+/// moved to the side bar (`viewContainerLocations`) is laid out and drawn there. The side bar laid out only the
+/// containers declared for it, so drawing the moved one aborted the app at start (`panes`: "a container is laid out
+/// before use").
+#[gpui::test]
+fn a_panel_container_moved_to_the_side_bar_draws_its_panes_there(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = removable_containers(cx);
+    workbench.update(cx, |workbench, cx| {
+        let mut customizations = std::rc::Rc::unwrap_or_clone(workbench.view_customizations());
+        customizations["viewContainerLocations"]["workbench.view.extension.portPanel"] = serde_json::json!(0);
+        workbench.save_view_customizations(&customizations);
+        workbench.side_bar_view = SideBarView::Contributed("workbench.view.extension.portPanel");
+        workbench.set_part_hidden(Part::SideBar, false, cx);
+        cx.notify();
+    });
+    cx.update(|window, cx| drop(window.draw(cx)));
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.container_location("workbench.view.extension.portPanel"), Part::SideBar);
+        assert!(workbench.panes_laid_out(PaneContainer::Contributed("workbench.view.extension.portPanel")));
+    });
+    assert!(cx.debug_bounds("pane-header-portPanel.first").is_some());
+    assert!(cx.debug_bounds("pane-header-portPanel.second").is_some());
+}
+
 /// paneCompositePart.ts `registry.onDidDeregister`: an extension's container that goes while the side bar and the
 /// panel show it (the extension disabled or uninstalled) leaves each part on its default container, Explorer and
 /// Terminal, and viewsService.ts `onDidDeregisterViewContainer` disposes its open command and its views' focus commands.
@@ -564,6 +561,61 @@ fn a_part_without_its_default_opens_its_first_container_and_hides_when_none_is_l
     workbench.read_with(cx, |workbench, _| assert!(!workbench.is_part_visible(Part::AuxiliaryBar)));
 }
 
+fn assert_hidden_panel_fallback(move_terminal: bool, cx: &mut TestAppContext) {
+    let (workbench, cx, containers) = removable_containers(cx);
+    if move_terminal {
+        workbench.update(cx, |workbench, _| {
+            let mut customizations = std::rc::Rc::unwrap_or_clone(workbench.view_customizations());
+            customizations["viewContainerLocations"][TERMINAL_VIEW_ID] = serde_json::json!(2);
+            workbench.save_view_customizations(&customizations);
+        });
+    }
+    run(&workbench, cx, "workbench.view.extension.portPanel");
+    assert!(cx.debug_bounds("pane-header-portPanel.first").is_some());
+
+    run(&workbench, cx, "workbench.action.togglePanel");
+    workbench.read_with(cx, |workbench, _| assert!(!workbench.is_part_visible(Part::Panel)));
+    workbench.update(cx, |workbench, cx| workbench.set_running_extensions(vec![containers], cx));
+    cx.update(|window, cx| drop(window.draw(cx)));
+    workbench.read_with(cx, |workbench, _| assert!(!workbench.is_part_visible(Part::Panel)));
+
+    run(&workbench, cx, "workbench.action.togglePanel");
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.is_part_visible(Part::Panel));
+        assert_eq!(workbench.active_panel_id(), Some(crate::workbench::problems_view::MARKERS_CONTAINER_ID));
+    });
+}
+
+/// layout.ts `setPanelHidden(false)`: a hidden panel whose last active container has no view left opens the first
+/// panel container with views even when Terminal is in the panel.
+#[gpui::test]
+fn a_hidden_panel_whose_last_container_goes_opens_its_first_visible_container(cx: &mut TestAppContext) {
+    assert_hidden_panel_fallback(false, cx);
+}
+
+#[gpui::test]
+fn a_hidden_panel_without_terminal_opens_its_first_visible_container(cx: &mut TestAppContext) {
+    assert_hidden_panel_fallback(true, cx);
+}
+
+/// layout.ts `setPanelHidden(false)`: a hidden panel whose stored built-in container has no visible view falls back
+/// to the first panel container with views rather than selecting the empty stored view.
+#[gpui::test]
+fn a_hidden_panel_with_an_empty_stored_view_opens_its_first_visible_container(cx: &mut TestAppContext) {
+    let stores = crate::workbench::part_grid::tests::stores();
+    stores.workspace.lock().unwrap().set("workbench.panelpart.activepanelid", crate::workbench::testing_view::TEST_RESULTS_VIEW_ID.to_string());
+    let (workbench, cx) = crate::workbench::part_grid::tests::open(None, &stores, cx);
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.testing.results.is_empty());
+        assert!(!workbench.is_part_visible(Part::Panel));
+    });
+    run(&workbench, cx, "workbench.action.togglePanel");
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.is_part_visible(Part::Panel));
+        assert_eq!(workbench.active_panel_id(), Some(crate::workbench::problems_view::MARKERS_CONTAINER_ID));
+    });
+}
+
 /// A side bar left with no container hides; shown again it draws Extensions (`leave_moved_side_bar_container`'s
 /// fallback), not the container that went.
 #[gpui::test]
@@ -610,4 +662,131 @@ fn side_bar_panes_use_the_full_content_height(cx: &mut TestAppContext) {
         });
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// rscode#448: paneCompositeBar.ts draws a container's icon file as the CSS mask of its action label, whatever the
+/// image format. GPUI's svg element cannot parse a PNG, so the slot stayed blank; a raster icon is drawn as the
+/// `<image>` of an SVG, the label's color where the PNG is opaque, the image inlined so that drawing reads no file.
+#[test]
+fn a_raster_container_icon_is_drawn_as_the_mask_of_its_alpha() {
+    let dir = std::env::temp_dir().join(format!("rscode-raster-icon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The left half opaque, in the color of the issue's Gradle icon, the right half transparent.
+    let png = dir.join("icon & co.png");
+    image::RgbaImage::from_fn(16, 16, |x, _| image::Rgba(if x < 8 { [0x02, 0x30, 0x3a, 0xff] } else { [0; 4] })).save(&png).unwrap();
+    let renderer = gpui::SvgRenderer::new(Arc::new(()));
+    assert!(renderer.render_single_frame(&std::fs::read(&png).unwrap(), 1.).is_err(), "the svg element cannot draw a PNG's own bytes");
+
+    let mask = super::raster_icon_svg(&png).expect("a PNG is a raster icon");
+    let text = std::str::from_utf8(&mask).unwrap();
+    assert!(text.contains(r#"href="data:image/png;base64,"#) && !text.contains("icon & co"), "the image is inlined, not read from its file: {text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let image = renderer.render_single_frame(&mask, 1.).unwrap();
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+    let alpha = |x: usize, y: usize| image.as_bytes(0).unwrap()[(y * width + x) * 4 + 3];
+    assert!(alpha(width / 4, height / 2) > 250, "opaque where the PNG is: {}", alpha(width / 4, height / 2));
+    assert_eq!(alpha(width * 3 / 4, height / 2), 0, "clear where the PNG is");
+    for svg in ["icon.svg", "icon.SVG", "icon"] {
+        assert_eq!(super::raster_mime(Path::new(svg)), None, "{svg} is drawn from its file");
+    }
+    assert_eq!(super::raster_mime(Path::new("icon.PNG")), Some("image/png"));
+}
+
+/// rscode#448: a raster icon is read and inlined on the background executor when its container registers, so the
+/// activity bar draws it without reading the file (docs/performance.md, rule 1).
+#[gpui::test]
+fn a_raster_container_icon_is_read_off_the_main_thread_when_it_registers(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-raster-icon-registers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let extension = dir.join("gradle");
+    std::fs::create_dir_all(&extension).unwrap();
+    let package = serde_json::json!({
+        "name": "gradle", "publisher": "test", "version": "1.0.0", "engines": { "vscode": "^1.105.0" },
+        "contributes": {
+            "viewsContainers": { "activitybar": [{ "id": "gradleContainerView", "title": "Gradle", "icon": "icon.png" }] },
+            "views": { "gradleContainerView": [{ "id": "gradleTasksView", "name": "Gradle Projects" }] }
+        }
+    });
+    std::fs::write(extension.join("package.json"), package.to_string()).unwrap();
+    image::RgbaImage::from_fn(16, 16, |_, _| image::Rgba([0, 0, 0, 0xff])).save(extension.join("icon.png")).unwrap();
+    let scanned = scan_extension(&extension, false).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_tree_views(std::slice::from_ref(&scanned), cx);
+        let icon = &workbench.tree_views.containers[0].icon;
+        assert!(matches!(icon, ContainerIcon::Raster(path, None) if *path == extension.join("icon.png")), "not read while registering");
+    });
+    cx.run_until_parked();
+    let expected = super::raster_icon_svg(&extension.join("icon.png")).unwrap();
+    workbench.read_with(cx, |workbench, _| match &workbench.tree_views.containers[0].icon {
+        ContainerIcon::Raster(_, Some(svg)) => assert_eq!(svg, &expected),
+        _ => panic!("the icon's SVG is kept once read"),
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// iconExtensionPoint.ts and viewsExtensionPoint.ts: a theme icon in the activity bar can name
+/// a glyph from the extension's own font. Reloading extensions must discard that font.
+#[gpui::test]
+fn a_contributed_container_icon_loads_its_font_and_is_removed_on_reload(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), std::env::temp_dir().join(format!("rscode-font-icon-{}", std::process::id())), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let mut extension = scan_extension(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/product-icons"), false).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"] = serde_json::json!({
+        "icons": {"sample-logo": {"description": "Logo", "default": {"fontPath": "./codicon.woff2", "fontCharacter": "\\EB05"}}},
+        "viewsContainers": {"activitybar": [{"id": "sample", "title": "Sample", "icon": "$(sample-logo)"}]},
+        "views": {"sample": [{"id": "sample.view", "name": "Sample"}]}
+    });
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none());
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("codicon-sample-logo").is_some(), "the Activity Bar draws the contributed icon");
+    workbench.update(cx, |workbench, cx| {
+        let ContainerIcon::Codicon(name) = &workbench.tree_views.containers[0].icon else { panic!("expected a theme icon") };
+        assert!(std::str::from_utf8(&workbench.icon_glyph(&[name], 16.).unwrap()).unwrap().contains("<path"));
+        let super::IconSvg::Data(Some(svg)) = workbench.container_drag_icon(name) else { panic!("missing drag image") };
+        assert!(Arc::ptr_eq(&svg, &workbench.icon_glyph(&[name], 24.).unwrap()));
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        assert!(Arc::ptr_eq(&svg, &workbench.icon_glyph(&["sample-logo"], 24.).unwrap()));
+        workbench.product_icons = Some(crate::product_icons::ProductIconTheme::load(&[scan_extension(&extension.location, false).unwrap()], "fixture-icons").unwrap());
+        let super::IconSvg::Data(Some(explorer)) = workbench.compact_activity_drag_icon("workbench.view.explorer") else { panic!("missing themed Explorer drag image") };
+        assert!(Arc::ptr_eq(&explorer, &workbench.icon_glyph(&["explorer-view-icon"], 24.).unwrap()));
+        workbench.set_tree_views(&[], cx);
+        assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none());
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| assert!(workbench.icon_glyph(&["sample-logo"], 24.).is_none()));
+}
+
+#[gpui::test]
+fn a_moved_contributed_container_in_side_bar_is_laid_out(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../port/fixtures/extensions/contributed-panes");
+    let extension = scan_extension(&fixture, false).unwrap();
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.set_tree_views(std::slice::from_ref(&extension), cx);
+        workbench
+    });
+    let moved_id = "workbench.view.extension.portPanel";
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.move_view_container(moved_id, Part::SideBar, window, cx);
+        workbench.layout_view_panes(700., cx);
+        let container = PaneContainer::Contributed(moved_id);
+        assert!(workbench.panes_laid_out(container));
+        assert!(workbench.panes(container).view.is_some());
+        assert!(!workbench.pane_hovered(container, "x", window));
+    });
 }

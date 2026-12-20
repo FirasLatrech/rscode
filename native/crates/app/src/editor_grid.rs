@@ -237,10 +237,13 @@ impl EditorGrid {
         self.drag = Some(sash.path.clone());
     }
 
-    pub fn drag_sash(&mut self, current: f32, alt: bool) {
-        let Some(path) = self.drag.clone() else { return };
-        self.branch_mut(&path).split.drag_sash(current, alt);
+    pub fn drag_sash(&mut self, current: f32, alt: bool) -> bool {
+        let Some(path) = self.drag.clone() else { return false };
+        if !self.branch_mut(&path).split.drag_sash(current, alt) {
+            return false;
+        }
         self.relayout();
+        true
     }
 
     /// The sash being dragged and its branch's orientation.
@@ -352,6 +355,11 @@ impl EditorGrid {
         existing.collect()
     }
 
+    /// editorPart.ts `isTwoDimensionalGrid`: a row or a column of the root is split itself.
+    pub fn is_two_dimensional(&self) -> bool {
+        self.root.children.iter().any(|child| matches!(child, Node::Branch(_)))
+    }
+
     /// grid.ts `SerializableGrid.serialize`; a hidden view keeps the size it comes back at.
     pub fn serialize(&self) -> (SerializedNode, Orientation, f32, f32) {
         let (_, across) = self.root_extents();
@@ -447,7 +455,7 @@ impl EditorGrid {
     }
 }
 
-fn orthogonal(orientation: Orientation) -> Orientation {
+pub fn orthogonal(orientation: Orientation) -> Orientation {
     match orientation {
         Orientation::Horizontal => Orientation::Vertical,
         Orientation::Vertical => Orientation::Horizontal,

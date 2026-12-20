@@ -157,11 +157,6 @@ mod line_comment {
     use super::*;
 
     #[test]
-    fn comment_single_line() {
-        line(&["some text", "\tsome more text"], (1, 1, 1, 1), &["!@# some text", "\tsome more text"], (1, 5, 1, 5));
-    }
-
-    #[test]
     fn case_insensitive() {
         line_rem(&["REM some text"], (1, 1, 1, 1), &["some text"], (1, 1, 1, 1));
     }
@@ -217,11 +212,6 @@ mod line_comment {
     }
 
     #[test]
-    fn multiple_lines() {
-        line(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (2, 4, 1, 1), &["!@# first", "!@# \tsecond line", "third line", "fourth line", "fifth"], (2, 8, 1, 5));
-    }
-
-    #[test]
     fn toggle_single_line() {
         line(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["!@# first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 5, 1, 5));
         line(&["!@# first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 4, 1, 4), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1));
@@ -231,11 +221,6 @@ mod line_comment {
     fn toggle_multiple_lines() {
         line(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (2, 4, 1, 1), &["!@# first", "!@# \tsecond line", "third line", "fourth line", "fifth"], (2, 8, 1, 5));
         line(&["!@# first", "!@# \tsecond line", "third line", "fourth line", "fifth"], (2, 7, 1, 4), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (2, 3, 1, 1));
-    }
-
-    #[test]
-    fn issue_5964_ctrl_to_create_comment_when_cursor_is_at_the_beginning_of_the_line_puts_the_cursor_in_a_strange_position() {
-        line(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["!@# first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 5, 1, 5));
     }
 
     #[test]
@@ -270,15 +255,11 @@ mod line_comment {
     }
 
     #[test]
-    fn fall_back_to_block_comment_command() {
-        line_as_parens(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["( first )", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 3));
-    }
-
-    #[test]
     fn fall_back_to_block_comment_command_toggle() {
         line_as_parens(&["(first)", "\tsecond line", "third line", "fourth line", "fifth"], (1, 7, 1, 2), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 1));
     }
 
+    // lineCommentCommand.test.ts uses the same input and expected selection for the block-comment fallback and bug 9513.
     #[test]
     fn bug_9513_expand_single_line_to_uncomment_auto_block() {
         line_as_parens(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 1), &["( first )", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 3));
@@ -327,6 +308,16 @@ mod line_comment {
         line_in_mixed_modes(&["<div>", "  {123}", "</div>"], (2, 4, 2, 4), &["<div>", "  {/* {123} */}", "</div>"], (2, 8, 2, 8));
     }
 
+
+    /// '#352537: comment token ending with a space does not get a second space'
+    #[test]
+    fn issue_352537_token_ending_with_a_space_gets_no_second_space() {
+        let rem = |lines: &[&str], given: Sel, expected: &[&str], expected_selection: Sel| line_with(Comments { line: Some("@REM "), ..Comments::default() }, LineCommentKind::Toggle, true, true, lines, given, expected, expected_selection);
+        rem(&["echo hello"], (1, 1, 1, 1), &["@REM echo hello"], (1, 6, 1, 6));
+        rem(&["@REM echo hello"], (1, 6, 1, 6), &["echo hello"], (1, 1, 1, 1));
+        rem(&["echo first", "    echo second"], (1, 1, 2, 16), &["@REM echo first", "@REM     echo second"], (1, 6, 2, 21));
+        rem(&["@REM echo first", "@REM     echo second"], (1, 1, 2, 21), &["echo first", "    echo second"], (1, 1, 2, 16));
+    }
 }
 
 mod block_comment {
@@ -349,11 +340,6 @@ mod block_comment {
     }
 
     #[test]
-    fn one_line_selection() {
-        block(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 3), &["fi<0 rst 0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 9));
-    }
-
-    #[test]
     fn one_line_selection_toggle() {
         block(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 3), &["fi<0 rst 0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 6, 1, 9));
         block(&["fi<0rst0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 8, 1, 5), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 6));
@@ -361,11 +347,6 @@ mod block_comment {
         block(&["<0 first0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 9, 1, 1), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 6));
         block(&["<0first 0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 9, 1, 1), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 1, 1, 6));
         block(&["fi<0rst0>", "\tsecond line", "third line", "fourth line", "fifth"], (1, 8, 1, 5), &["first", "\tsecond line", "third line", "fourth line", "fifth"], (1, 3, 1, 6));
-    }
-
-    #[test]
-    fn multi_line_selection() {
-        block(&["first", "\tsecond line", "third line", "fourth line", "fifth"], (2, 4, 1, 1), &["<0 first", "\tse 0>cond line", "third line", "fourth line", "fifth"], (1, 4, 2, 4));
     }
 
     #[test]

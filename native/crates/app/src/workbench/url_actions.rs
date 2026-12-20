@@ -57,7 +57,7 @@ impl Workbench {
     fn open_url_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let last = self.workspace_storage.lock().unwrap().get(OPEN_URL_STORAGE_KEY).unwrap_or_default().to_owned();
         let mut input = QuickInput::new(0, Kind::InputBox);
-        input.prompt = Some("URL to open".into());
+        input.prompt = Some(crate::nls::localize_key(Some("vs/workbench/contrib/url/browser/url.contribution#urlToOpen"), "URL to open").into_owned());
         input.set_value(last);
         let answer = self.ask_input(input, window, cx);
         cx.spawn_in(window, async move |workbench, cx| {

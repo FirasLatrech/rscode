@@ -46,13 +46,17 @@ impl Workbench {
 
     /// fileCommands.ts `save`: the editor's model, also when clean (`force`).
     pub(super) fn save_editor(&mut self, index: usize, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
-        let document = self.editors.tab_model(index).document();
+        self.save_group_editor(self.editors.id, index, SaveOptions::default(), cx)
+    }
+
+    pub(super) fn save_group_editor(&mut self, group: u32, index: usize, options: SaveOptions, cx: &mut Context<Self>) -> oneshot::Receiver<bool> {
+        let document = self.editors.editor_model(&self.editors.group_tabs(group).0[index]).document();
         let (scheme, path) = (document.scheme.clone(), document.path.clone());
         drop(document);
         if scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME {
             return self.save_notebook_editor(&path.to_string_lossy(), cx);
         }
-        self.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { force: true, ..SaveOptions::default() }, cx)
+        self.save_model_with(scheme, path, SaveReason::Explicit, SaveOptions { force: true, ..options }, cx)
     }
 
     /// `textFileService.save` of any open model, one without an editor too.
@@ -222,11 +226,11 @@ impl EntityInputHandler for Workbench {
         };
         let editor = self.editors.active_mut().expect("input goes to the active editor");
         let change = editor.type_replacing(text, previous, next, "type");
-        self.model_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
+        self.editor_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
         if self.overtype {
             let editor = self.editors.active_mut().expect("input goes to the active editor");
             let change = editor.overtype_composed(text);
-            self.model_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
+            self.editor_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
         }
     }
 
@@ -252,7 +256,7 @@ impl EntityInputHandler for Workbench {
         }
         let marked_start = utf16_column(&editor.document().lines[start.line], start.column);
         self.marked_text = (!new_text.is_empty()).then(|| marked_start..marked_start + new_text.encode_utf16().count());
-        self.model_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
+        self.editor_content_changed(change, Cursor { moved: false, source: "keyboard", reveal: Reveal::All }, cx);
     }
 
     /// `_updateCharacterBounds`: where the chars of `range` draw, so the IME's candidate window opens below them.

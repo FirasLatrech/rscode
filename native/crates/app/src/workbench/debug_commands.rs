@@ -1,7 +1,6 @@
 //! The debug commands of debugCommands.ts, debugEditorActions.ts and the views' actions, with the context keys of
 //! debug.ts that their keybindings and menus read.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use futures::channel::oneshot;
@@ -119,6 +118,11 @@ impl Workbench {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             Outcome::done()
         });
+        // debugEditorActions.ts `CloseExceptionWidgetAction` (Escape while `exceptionWidgetVisible`).
+        self.commands.register("editor.debug.action.closeExceptionWidget", |workbench, _, _, cx| {
+            workbench.close_exception_widget(cx);
+            Outcome::done()
+        });
         self.commands.register("editor.debug.action.toggleBreakpoint", |workbench, _, _, cx| {
             let Some(editor) = workbench.editors.active() else { return Outcome::done() };
             let mut lines: Vec<u32> = editor.selections.iter().map(|selection| selection.head.line as u32 + 1).collect();
@@ -174,7 +178,7 @@ impl Workbench {
             workbench.breakpoints_changed(crate::debug::BreakpointsChange::default(), true, cx);
             let ids: Vec<String> = workbench.debug.sessions.iter().map(|session| session.id.clone()).collect();
             for id in ids {
-                workbench.send_all_breakpoints(&id, cx);
+                workbench.send_all_breakpoints(&id, &[], cx);
             }
             Outcome::done()
         });
@@ -239,8 +243,15 @@ impl Workbench {
             Outcome::done()
         });
         // debugCommands.ts CONFIGURE / ADD_CONFIGURATION: launch.json of the selected folder, created when missing.
-        self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(window, cx));
-        self.commands.register("debug.addConfiguration", |workbench, _, window, cx| workbench.open_launch_json(window, cx));
+        self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(false, None, window, cx));
+        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| {
+            // run_menu_command passes its origin instead of a launch URI.
+            let uri = match args.as_slice() {
+                [origin] if origin.as_object().is_some_and(|origin| origin.len() == 1 && origin.get("from").and_then(Value::as_str) == Some("menu")) => None,
+                args => args.first(),
+            };
+            workbench.open_launch_json(true, uri, window, cx)
+        });
         self.commands.register("workbench.action.debug.selectandstart", |workbench, _, window, cx| {
             workbench.show_quick_access(super::quick_access::start_debug::PREFIX, false, false, window, cx);
             Outcome::done()
@@ -483,28 +494,76 @@ impl Workbench {
 
     /// debugCommands.ts CONFIGURE: the launch.json of the selected folder (`.rscode/` when the folder has one),
     /// created with the empty configuration list upstream writes without initial configurations.
-    fn open_launch_json(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let (folder, _) = self.selected_launch();
-        let Some(folder) = folder else { return Outcome::error("Open a folder or workspace to configure debugging.") };
-        self.open_folder_launch_json(&folder, window, cx)
+    fn open_launch_json(&mut self, add: bool, uri: Option<&Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let folder = match uri {
+            Some(uri) => uri.as_str().and_then(|uri| self.workspace_folders().into_iter().find(|folder| crate::editor::uri_string("file", &launch_file(folder)) == uri)),
+            None => self.selected_launch().0,
+        };
+        let Some(folder) = folder else {
+            return Outcome::error(if uri.is_some() { "The target is not a workspace folder's launch.json." } else { "Open a folder or workspace to configure debugging." });
+        };
+        self.open_folder_launch_json(&folder, add, window, cx)
     }
 
     /// launch.ts `openConfigFile` of a folder's launch.json, created when missing.
-    pub(super) fn open_folder_launch_json(&mut self, folder: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let file = config::service::folder_config_dir(&folder).join("launch.json");
-        if !file.exists() {
-            let content = "{\n\t// Use IntelliSense to learn about possible attributes.\n\t// Hover to view descriptions of existing attributes.\n\t// For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387\n\t\"version\": \"0.2.0\",\n\t\"configurations\": []\n}";
+    pub(super) fn open_folder_launch_json(&mut self, folder: &std::path::Path, add: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let file = launch_file(folder);
+        let created = !file.exists();
+        if created {
+            let content = initial_launch_json();
             let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, content));
             if let Err(error) = written {
                 return Outcome::error(format!("writing {}: {error}", file.display()));
             }
         }
-        self.open_file(file, true, window, cx);
+        self.open_file(file.clone(), true, window, cx);
+        if add && !created && self.editors.active().is_some_and(|editor| {
+            let doc = editor.document();
+            doc.is_on_disk("file", &file) && doc.open_error.is_none()
+        }) && !self.edit_blocked(false, cx) {
+            self.add_launch_configuration(cx);
+        }
         Outcome::done()
     }
 
+    /// debugEditorContribution.ts `addLaunchConfiguration`: make room after the array opener, then suggest.
+    fn add_launch_configuration(&mut self, cx: &mut Context<Self>) {
+        use config::json::{NodeType, ParseOptions, Segment, parse_tree};
+        const CONFIGURATIONS: &str = "configurations";
+        let array_start = |this: &Self| {
+            let doc = this.editors.active()?.document();
+            let mut errors = Vec::new();
+            let tree = parse_tree(&doc.lines.join("\n"), &mut errors, ParseOptions { allow_empty_content: true, ..Default::default() });
+            let root = tree.root.map(|root| tree.node(root));
+            if !errors.is_empty() || root.is_some_and(|root| root.kind != NodeType::Object) {
+                return None;
+            }
+            let mut properties = root.into_iter().flat_map(|root| &root.children).map(|&index| tree.node(index))
+                .filter(|property| property.children.first().is_some_and(|&key| tree.node(key).value == CONFIGURATIONS));
+            let Some(property) = properties.next() else { return Some(None) };
+            let array = tree.node(*property.children.get(1)?);
+            if array.kind != NodeType::Array || properties.next().is_some() {
+                return None;
+            }
+            Some(Some(crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", array.offset + 1)))
+        };
+        let Some(position) = array_start(self) else { return };
+        let Some(position) = position.or_else(|| {
+            self.editors.active_mut().expect("the launch editor").push_undo_stop();
+            self.edit_active_json_property(&[Segment::Key(CONFIGURATIONS.into())], &json!([]), cx);
+            array_start(self).flatten()
+        }) else { return };
+        self.set_active_position(position);
+        if self.editors.active().expect("the launch editor").document().lines[position.line].trim_end().chars().count() > position.column {
+            self.run_indenting(|editor, auto| editor.line_break_insert(auto).into_iter().collect(), cx);
+            self.set_active_position(position);
+        }
+        self.run_indenting(|editor, auto| editor.insert_line_after(auto).into_iter().collect(), cx);
+        self.trigger_suggest(super::suggest_controller::TriggerOptions::new(false), cx);
+    }
+
     /// debug.ts context keys.
-    pub(super) fn debug_context(&self, window: &Window, context: &mut HashMap<String, Value>) {
+    pub(super) fn debug_context(&self, window: &Window, context: &mut crate::contextkey::KeyContext) {
         let state = self.debug.state();
         let focused = self.debug.focused_session();
         context.insert("debugState".into(), json!(state.context_value()));
@@ -533,7 +592,7 @@ impl Workbench {
         self.disassembly_list_context(window, context);
         let language = self.editors.active().filter(|editor| editor.document().scheme == "file").map(|editor| editor.document().language_id.clone());
         context.insert("languageSupportsDisassembleRequest".into(), json!(language.is_some_and(|language| self.debug.debuggers.iter().any(|debugger| debugger.interested_in_language(&language)))));
-        let simple = state == State::Inactive && !self.workspace_folders().iter().any(|folder| !self.folder_launch(folder).configurations.is_empty());
+        let simple = state == State::Inactive && !self.has_launch_configuration();
         context.insert("debugUx".into(), json!(if simple { "simple" } else { "default" }));
         for setting in ["debug.toolBarLocation", "debug.hideLauncherWhileDebugging"] {
             context.insert(format!("config.{setting}"), self.setting(setting));
@@ -556,6 +615,18 @@ impl Workbench {
     }
 }
 
+fn launch_file(folder: &std::path::Path) -> PathBuf {
+    config::service::folder_config_dir(folder).join("launch.json")
+}
+
+/// debugger.ts `getInitialConfigurationContent` with no initial configurations.
+fn initial_launch_json() -> String {
+    let attributes = crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/debugger#launch.config.comment1"), "Use IntelliSense to learn about possible attributes.");
+    let descriptions = crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/debugger#launch.config.comment2"), "Hover to view descriptions of existing attributes.");
+    let link = crate::nls::localize_args("vs/workbench/contrib/debug/common/debugger#launch.config.comment3", "For more information, visit: {0}", &["https://go.microsoft.com/fwlink/?linkid=830387"]);
+    format!("{{\n\t// {attributes}\n\t// {descriptions}\n\t// {link}\n\t\"version\": \"0.2.0\",\n\t\"configurations\": []\n}}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -566,6 +637,66 @@ mod tests {
     use super::*;
     use crate::debug::session::Session;
     use crate::editor::{Position, Selection};
+
+    #[test]
+    fn localized_launch_comments_preserve_the_link_and_json_keys() {
+        let _pack = crate::nls::test_pack::set(serde_json::json!({"vs/workbench/contrib/debug/common/debugger": {
+            "launch.config.comment3": "Więcej informacji: {0}"
+        }}));
+        let content = super::initial_launch_json();
+        assert!(content.contains("// Więcej informacji: https://go.microsoft.com/fwlink/?linkid=830387"));
+        assert!(content.contains("\"configurations\": []"));
+    }
+
+    #[gpui::test]
+    fn add_configuration_edits_existing_launch_at_the_array_and_requests_suggestions(cx: &mut TestAppContext) {
+        let (workbench, cx, _host, dir) = crate::workbench::goto_symbol::tests::open(cx, "add-launch-configuration", "");
+        let file = config::service::folder_config_dir(&dir).join("launch.json");
+        let _ = std::fs::remove_file(&file);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let add = "debug.addConfiguration";
+            let uri = |path: &Path| json!(crate::editor::uri_string("file", path));
+            let menu = || vec![json!({ "from": "menu" })];
+            let buffer = |w: &Workbench| w.editors.active().unwrap().document().lines.join("\n");
+            for target in [uri(&dir.join("test.code-workspace")), uri(&dir.join("User/settings.json")), json!({ "from": "menu", "uri": "file:///other/launch.json" })] {
+                assert!(matches!(workbench.execute_command(add, vec![target], window, cx), Outcome::Ready(Err(_))));
+            }
+            assert!(!file.exists(), "an explicit unsupported target must not create the folder launch");
+            drop(workbench.execute_command(add, vec![], window, cx));
+            drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json());
+            assert!(!workbench.editors.active().unwrap().is_dirty() && workbench.suggest.session.is_none());
+            for (text, args, edits) in [
+                ("[]", menu(), false),
+                (r#"{"configurations": }"#, menu(), false),
+                (r#"{"configurations":"keep"}"#, menu(), false),
+                (r#"{"configurations":[],"configurations":[]}"#, menu(), false),
+                (r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, menu(), true),
+                (r#"{"version":"0.2.0"}"#, vec![uri(&file)], true),
+            ] {
+                workbench.run_on_active_editor(|editor| { editor.select_all(); editor.type_text(text) }, cx);
+                assert!(matches!(workbench.execute_command(add, args, window, cx), Outcome::Ready(Ok(_))));
+                if !edits {
+                    assert_eq!(buffer(workbench), text);
+                    assert!(workbench.suggest.session.is_none());
+                    continue;
+                }
+                let editor = workbench.editors.active().unwrap();
+                let document = editor.document();
+                let line = editor.selection().head.line;
+                assert!(line > 0 && document.lines[line - 1].trim_end().ends_with('[') && document.lines[line].trim().is_empty());
+                assert_eq!(document.lines.join("\n").contains(r#""keep""#), text.contains(r#""keep""#));
+                assert!(workbench.suggest.session.as_ref().is_some_and(|session| !session.options.auto));
+                drop(document);
+                for _ in 0..3 {
+                    if buffer(workbench) == text { break; }
+                    workbench.run_on_active_editor(crate::editor::OpenEditor::undo, cx);
+                }
+                assert_eq!(buffer(workbench), text, "undo must stop at the untouched unsaved draft");
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json(), "edits stay in the buffer");
+        });
+    }
 
     #[gpui::test]
     fn run_to_cursor_continues_the_thread_that_verified_and_removes_its_breakpoint_at_the_stop(cx: &mut TestAppContext) {
@@ -637,8 +768,10 @@ mod tests {
             for _ in 0..10 {
                 cx.run_until_parked();
                 for message in host.try_iter() {
+                    // The host answers `$substituteVariables` with the configuration, or the start stops at its error.
+                    let answer = if message.method == "$substituteVariables" { message.args[1].clone() } else { Value::Null };
                     if let Some(reply) = message.reply {
-                        let _ = reply.send(Ok(Value::Null));
+                        let _ = reply.send(Ok(answer));
                     }
                 }
             }
@@ -656,6 +789,31 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcd", "saveBeforeRestart");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// rscode#909, debugService.ts `removeBreakpoints`: the file of a removed breakpoint is sent again, with no breakpoints
+    /// once its last one is gone, so the adapter stops there no more.
+    #[gpui::test]
+    fn removing_the_last_breakpoint_of_a_file_sends_the_file_with_none(cx: &mut TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let uri = crate::debug::uri_from_string("file:///tmp/a.dart");
+        workbench.update(cx, |workbench, _| {
+            let mut session = Session::new("s".into(), 1, json!({ "name": "s", "type": "dart", "request": "launch" }), json!({}), None, json!({}));
+            session.initialized = true;
+            workbench.debug.sessions.push(session);
+            workbench.debug.model.add_breakpoints(&uri, vec![BreakpointData::at(2)]);
+        });
+        host.try_iter().count();
+
+        workbench.update(cx, |workbench, cx| workbench.toggle_breakpoint(&uri, 2, None, cx));
+        let sent: Vec<Value> = host.try_iter().filter(|message| message.method == "$sendDAMessage").map(|message| message.args[1].clone()).collect();
+        let set = sent.iter().find(|request| request["command"] == "setBreakpoints").expect("the file is sent again");
+        assert_eq!(set["arguments"]["source"]["path"]["path"], "/tmp/a.dart");
+        assert_eq!(set["arguments"]["breakpoints"], json!([]));
     }
 
     #[gpui::test]
@@ -767,7 +925,7 @@ mod tests {
                 let focus = super::super::debug_service::DebugFocus { session: Some("s".into()), thread: Some(1), frame: Some(3) };
                 workbench.set_debug_focus(focus, super::super::debug_service::Reveal::TakingFocus, window, cx);
                 if !laid_out {
-                    workbench.editor_laid_out(viewport, None, cx);
+                    _ = workbench.editor_laid_out(viewport, None);
                 }
                 workbench.editors.active().unwrap().scroll.top
             })

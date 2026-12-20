@@ -29,7 +29,10 @@ pub fn enter(window: &Window) -> Option<Saved> {
     let mtm = MainThreadMarker::new().expect("GPUI windows live on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     let screen = ns_window.screen().or_else(|| NSScreen::mainScreen(mtm))?;
-    let saved = Saved { frame: ns_window.frame(), style_mask: ns_window.styleMask(), movable: ns_window.isMovable(), presentation: app.currentSystemPresentationOptions() };
+    // Presentation options belong to the application. Every window remembers the value from before
+    // the first one entered, so the order in which the windows leave does not matter.
+    let presentation = previous_presentation().unwrap_or_else(|| app.presentationOptions());
+    let saved = Saved { frame: ns_window.frame(), style_mask: ns_window.styleMask(), movable: ns_window.isMovable(), presentation };
     app.setPresentationOptions(NSApplicationPresentationOptions(NSApplicationPresentationOptions::AutoHideDock.0 | NSApplicationPresentationOptions::AutoHideMenuBar.0));
     let fixed = NSWindowStyleMask::Titled.0 | NSWindowStyleMask::Resizable.0 | NSWindowStyleMask::Miniaturizable.0;
     ns_window.setStyleMask(NSWindowStyleMask(saved.style_mask.0 & !fixed));
@@ -48,8 +51,15 @@ pub fn leave(window: &Window, saved: Saved) {
     closed(saved);
 }
 
-/// The presentation options from before, for a window that is gone.
+fn previous_presentation() -> Option<NSApplicationPresentationOptions> {
+    super::SIMPLE.with_borrow(|windows| windows.values().find_map(|simple| simple.saved.as_ref().map(|saved| saved.presentation)))
+}
+
+/// The presentation options from before, for the last window to leave simple full screen.
 pub fn closed(saved: Saved) {
+    if previous_presentation().is_some() {
+        return;
+    }
     let mtm = MainThreadMarker::new().expect("GPUI windows live on the main thread");
     NSApplication::sharedApplication(mtm).setPresentationOptions(saved.presentation);
 }

@@ -312,7 +312,7 @@ fn a_deferred_download_starts_once_the_connection_is_not_metered(cx: &mut gpui::
 
 #[gpui::test]
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn an_update_found_on_linux_waits_and_download_opens_its_link(cx: &mut gpui::TestAppContext) {
+fn an_update_found_on_linux_waits_and_download_opens_the_download_page(cx: &mut gpui::TestAppContext) {
     let bundle = writable_bundle("linux-download");
     let body = String::from_utf8(release("bbbb", "1.149.0", 2_000)).unwrap();
     let reply: &'static str = Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_boxed_str());
@@ -323,9 +323,10 @@ fn an_update_found_on_linux_waits_and_download_opens_its_link(cx: &mut gpui::Tes
         service.check_for_updates(true, cx);
     });
     cx.run_until_parked();
-    let State::AvailableForDownload { update } = service.read_with(cx, |service, _| service.state().clone()) else { panic!("no update found") };
+    assert_eq!(service.read_with(cx, |service, _| service.state().type_name()), "available for download");
     service.update(cx, |service, cx| service.download_update(true, cx));
-    assert_eq!(cx.opened_url(), Some(update.url));
+    // port/product.json `downloadUrl`: the feed's archive would not upgrade a .deb, .rpm or AppImage install.
+    assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/rokartur/rscode/releases/latest"));
     assert_eq!(service.read_with(cx, |service, _| service.state().type_name()), "idle");
 }
 
@@ -381,6 +382,10 @@ fn restart_starts_only_from_ready_and_a_veto_puts_ready_back(cx: &mut gpui::Test
 #[test]
 fn the_content_length_is_the_last_responses() {
     assert_eq!(content_length("HTTP/1.1 302 Found\r\ncontent-length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1234\r\n\r\n"), Some(1234));
+    let redirect = "HTTP/1.1 302 Found\r\nContent-Length: 32\r\n\r\n";
+    for final_response in ["", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 1"] {
+        assert_eq!(content_length(&format!("{redirect}{final_response}")), None);
+    }
     assert_eq!(content_length(""), None);
 }
 

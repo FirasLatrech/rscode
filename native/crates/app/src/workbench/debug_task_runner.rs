@@ -17,9 +17,6 @@ use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
 
 const DEBUG_TASK_ERROR_CHOICE_KEY: &str = "debug.taskerrorchoice";
-const DEBUG_ANYWAY_LABEL: &str = "Debug Anyway";
-const ABORT_LABEL: &str = "Abort";
-
 /// `IRunnerTaskSummary`.
 #[derive(Debug, PartialEq)]
 pub(super) struct TaskSummary {
@@ -85,13 +82,13 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
     }
     let label = task_id.as_str().or(task_id["name"].as_str()).unwrap_or_default();
     let message = match (error_count, exit_code) {
-        (2.., _) => format!("Errors exist after running preLaunchTask '{label}'."),
-        (1, _) => format!("Error exists after running preLaunchTask '{label}'."),
-        (_, Some(code)) => format!("The preLaunchTask '{label}' terminated with exit code {code}."),
-        _ => format!("The preLaunchTask '{label}' terminated."),
+        (2.., _) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskErrors", "Errors exist after running preLaunchTask '{0}'.", &[label]),
+        (1, _) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskError", "Error exists after running preLaunchTask '{0}'.", &[label]),
+        (_, Some(code)) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskExitCode", "The preLaunchTask '{0}' terminated with exit code {1}.", &[label, &code.to_string()]),
+        _ => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskTerminated", "The preLaunchTask '{0}' terminated.", &[label]),
     };
     let answer = on_workbench(this, cx, |_, window, cx| {
-        crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &message, None, &[DEBUG_ANYWAY_LABEL, "Show Errors", ABORT_LABEL], Some("Remember my choice in user settings"), cx)
+        crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, &message, None, &[&crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#debugAnyway"), "&&Debug Anyway"), &crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#showErrors"), "&&Show Errors"), &crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#abort"), "Abort")], Some(&crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#remember"), "Remember my choice in user settings")), cx)
     })?;
     let (choice, remember) = answer.await.unwrap_or((2, false));
     on_workbench(this, cx, |workbench, _, cx| {
@@ -116,7 +113,7 @@ async fn task_error_choice(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowCon
         Some(choice) => choice as usize,
         None => {
             let answer = on_workbench(this, cx, |_, window, cx| {
-                crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, &message, None, &[DEBUG_ANYWAY_LABEL, "Configure Task", "Cancel"], Some("Remember my choice for this task"), cx)
+                crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Critical, &message, None, &[&crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#debugAnyway"), "&&Debug Anyway"), &crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#configureTask"), "Configure Task"), &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], Some(&crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#rememberTask"), "Remember my choice for this task")), cx)
             })?;
             let (choice, remember) = answer.await.unwrap_or((2, false));
             if remember {
@@ -143,8 +140,8 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let tasks = fetched.await.unwrap_or_default();
     let Some(task) = find_task(&tasks, task_id) else {
         return Err(match task_id.as_str() {
-            Some(name) => format!("Could not find the task '{name}'."),
-            None => "Could not find the specified task.".into(),
+            Some(name) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFoundWithTaskId", "Could not find the task '{0}'.", &[name]),
+            None => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFound"), "Could not find the specified task.").into_owned(),
         });
     };
     // `ITaskService.run` asks for workspace trust first and, refused, resolves with no summary.
@@ -200,7 +197,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
             }
             _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task.id))? {
                 Some(true) => {}
-                Some(false) => break Err(format!("The task '{}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", task_label(task_id))),
+                Some(false) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
                 None => not_tracked = timer(cx, wait_time),
             },
             _ = slow => {
@@ -258,12 +255,12 @@ impl Workbench {
     /// "Waiting for preLaunchTask '{0}'...": a notification with progress and Debug Anyway, Configure Task (for a
     /// tasks.json task) and Abort; it answers the pressed button's index.
     fn show_slow_task_notification(&mut self, name: &str, can_configure: bool, cx: &mut gpui::Context<Self>) -> (Option<u64>, oneshot::Receiver<Result<Value, Value>>) {
-        let mut buttons = vec![DEBUG_ANYWAY_LABEL, ABORT_LABEL];
+        let mut buttons = vec![crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#debugAnywayNoMemo"), "Debug Anyway"), crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#abort"), "Abort")];
         if can_configure {
-            buttons.insert(1, "Configure Task");
+            buttons.insert(1, crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#configureTask"), "Configure Task"));
         }
-        let mut notification = Notification::new(Severity::Info, format!("Waiting for preLaunchTask '{name}'..."));
-        notification.primary = buttons.iter().enumerate().map(|(index, label)| Action { id: format!("workbench.notification.choice.{index}"), label: (*label).into(), run: Run::Reply(index as u64) }).collect();
+        let mut notification = Notification::new(Severity::Info, crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#runningTask", "Waiting for preLaunchTask '{0}'...", &[name]));
+        notification.primary = buttons.into_iter().enumerate().map(|(index, label)| Action { id: format!("workbench.notification.choice.{index}"), label: label.into_owned(), run: Run::Reply(index as u64) }).collect();
         notification.progress = Some(Progress { infinite: true, ..Progress::default() });
         let (sender, receiver) = oneshot::channel();
         let key = self.notify(notification);
@@ -285,7 +282,8 @@ mod tests {
     use super::*;
     use crate::host_sync::HostMessage;
 
-    /// The error a start reaches past the tasks: no adapter is registered for `mock`.
+    /// The error a start reaches past the tasks, in debugService.ts `showError`'s dialog: no adapter is registered for
+    /// `mock`.
     const PAST_THE_TASKS: &str = "Configured debug type 'mock' is not supported.";
 
     fn start_with_pre_launch_task(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
@@ -314,8 +312,8 @@ mod tests {
         (workbench, cx, receiver)
     }
 
-    fn notifications(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
-        workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().map(|item| item.message.text()).collect())
+    fn dialogs(workbench: &Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
+        workbench.read_with(cx, |workbench, _| workbench.dialogs.iter().map(|shown| shown.dialog.message.clone()).collect())
     }
 
     fn end_task(workbench: &Entity<Workbench>, cx: &mut VisualTestContext, code: i32) {
@@ -330,9 +328,9 @@ mod tests {
     #[gpui::test]
     fn the_session_starts_after_its_pre_launch_task_ends(cx: &mut TestAppContext) {
         let (workbench, cx, _host) = start_with_pre_launch_task(cx);
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
         end_task(&workbench, cx, 0);
-        assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
     }
 
     #[gpui::test]
@@ -340,7 +338,60 @@ mod tests {
         let (workbench, cx, _host) = start_with_pre_launch_task(cx);
         workbench.update(cx, |workbench, _| workbench.update_setting("debug.onTaskErrors", json!("abort")));
         end_task(&workbench, cx, 3);
-        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        assert!(!dialogs(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
         assert!(!workbench.read_with(cx, |workbench, _| workbench.debug.initializing));
+    }
+
+    #[gpui::test]
+    fn a_platform_specific_pre_launch_task_in_code_workspace_launch_json_runs(cx: &mut TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("project");
+        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+        let platform = crate::debug::configuration::current_platform_key();
+        let mut launch_config = json!({ "type": "mock", "request": "launch", "name": "Launch" });
+        launch_config[platform] = json!({ "preLaunchTask": "gulp: build" });
+        std::fs::write(
+            folder.join(".vscode/launch.json"),
+            json!({ "version": "0.2.0", "configurations": [launch_config] }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(".vscode/tasks.json"),
+            json!({
+                "version": "2.0.0",
+                "tasks": [{ "label": "marker-task", "type": "shell", "command": "echo TASK_RAN" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let workspace_file = dir.join("project.code-workspace");
+        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "project" }] }"#).unwrap();
+        let workspace = config::workspace::Workspace::from_file(workspace_file);
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let configured = workbench.configured_tasks();
+            assert!(find_task(&configured, &json!("marker-task")).is_some(), "folder tasks.json is found in a .code-workspace");
+            workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
+            workbench.tasks.providers.push((1, "gulp".into()));
+            drop(workbench.start_debugging(Some(folder.clone()), json!("Launch"), json!({ "startedByUser": true }), DebugTasks::PreLaunch, window, cx));
+        });
+        let dto = json!({ "_id": "gulp-build", "name": "build", "definition": { "type": "gulp", "task": "build" }, "source": { "label": "gulp" }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            for message in receiver.try_iter().filter(|message| message.method == "$provideTasks") {
+                let _ = message.reply.unwrap().send(Ok(json!({ "tasks": [dto.clone()] })));
+            }
+        }
+        cx.run_until_parked();
+        assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the platform preLaunchTask");
+        end_task(&workbench, cx, 0);
+        assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

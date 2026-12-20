@@ -246,17 +246,37 @@ fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &m
         Value::Array(rules) => token_colors.extend(rules.iter().cloned()),
         Value::String(file) => read_syntax_tokens(&path.parent().unwrap().join(file), colors, token_colors)?,
         Value::Null => {}
-        _ => anyhow::bail!("Problem parsing color theme file: {}. Property 'tokenColors' should be either an array specifying colors or a path to a TextMate theme file", path.display()),
+        _ => anyhow::bail!(crate::nls::localize_args(
+            "vs/workbench/services/themes/common/colorThemeData#error.invalidformat.tokenColors",
+            "Problem parsing color theme file: {0}. Property 'tokenColors' should be either an array specifying colors or a path to a TextMate theme file",
+            &[&path.display().to_string()],
+        )),
     }
     Ok(())
 }
 
 /// `_loadSyntaxTokens`: the `settings` rules of a .tmTheme plist.
 fn read_syntax_tokens(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>) -> anyhow::Result<()> {
-    let content = std::fs::read_to_string(path).with_context(|| format!("Problems loading tmTheme file {}", path.display()))?;
-    let theme = textmate::plist::parse(&content).map_err(|error| anyhow::anyhow!("Problems parsing tmTheme file: {error}"))?;
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        anyhow::anyhow!(crate::nls::localize_args(
+            "vs/workbench/services/themes/common/colorThemeData#error.cannotload",
+            "Problems loading tmTheme file {0}: {1}",
+            &[&path.display().to_string(), &error.to_string()],
+        ))
+    })?;
+    let theme = textmate::plist::parse(&content).map_err(|error| {
+        anyhow::anyhow!(crate::nls::localize_args(
+            "vs/workbench/services/themes/common/colorThemeData#error.cannotparse",
+            "Problems parsing tmTheme file: {0}",
+            &[&error.to_string()],
+        ))
+    })?;
     let Some(settings) = theme["settings"].as_array() else {
-        anyhow::bail!("Problem parsing tmTheme file: {}. 'settings' is not array.", path.display());
+        anyhow::bail!(crate::nls::localize_args(
+            "vs/workbench/services/themes/common/colorThemeData#error.plist.invalidformat",
+            "Problem parsing tmTheme file: {0}. 'settings' is not array.",
+            &[&path.display().to_string()],
+        ));
     };
     convert_settings(settings, colors, token_colors);
     Ok(())
@@ -542,6 +562,11 @@ impl Theme {
     /// `ColorThemeData.getColorCustomization`: the user's settings set the color.
     fn customizes(&self, key: &str) -> bool {
         matches!(self.custom_colors.get(key), Some(Some(_)))
+    }
+
+    /// colorExtensionPoint.ts: reloads the `contributes.colors` defaults from the running extensions.
+    pub fn set_extension_colors(&mut self, extensions: &[ScannedExtension]) {
+        self.extension_colors = Arc::new(extension_colors(extensions));
     }
 
     /// `ColorThemeData.setCustomColors` and `setCustomTokenColors`: the settings' values, then those of every
@@ -881,7 +906,10 @@ fn registry_default(key: &str, kind: ThemeKind) -> ColorValue {
         "window.activeBorder" => (None, None, Key("contrastBorder")),
         "titleBar.activeBackground" => (Hex("#3C3C3C"), Hex("#DDDDDD"), Hex("#000000")),
         "titleBar.activeForeground" => (Hex("#CCCCCC"), Hex("#333333"), Hex("#FFFFFF")),
-        "commandCenter.foreground" => (Key("titleBar.activeForeground"), Key("titleBar.activeForeground"), Key("titleBar.activeForeground")),
+        // src/vs/workbench/common/theme.ts: the Command Center inherits the menu selection colors on hover.
+        "menubar.selectionForeground" | "commandCenter.foreground" => (Key("titleBar.activeForeground"), Key("titleBar.activeForeground"), Key("titleBar.activeForeground")),
+        "menubar.selectionBackground" => (Key("toolbar.hoverBackground"), Key("toolbar.hoverBackground"), None),
+        "commandCenter.activeForeground" => (Key("menubar.selectionForeground"), Key("menubar.selectionForeground"), Key("menubar.selectionForeground")),
         "titleBar.inactiveForeground" => (Transparent(&Key("titleBar.activeForeground"), 0.6), Transparent(&Key("titleBar.activeForeground"), 0.6), None),
         "titleBar.inactiveBackground" => (Transparent(&Key("titleBar.activeBackground"), 0.6), Transparent(&Key("titleBar.activeBackground"), 0.6), None),
         "modernUI.shellBackground" => (Key("titleBar.activeBackground"), Key("titleBar.activeBackground"), Key("titleBar.activeBackground")),
@@ -892,10 +920,16 @@ fn registry_default(key: &str, kind: ThemeKind) -> ColorValue {
             Transparent(&Key("titleBar.inactiveForeground"), 0.25),
         ),
         "commandCenter.background" => (Hex("#FFFFFF0D"), Hex("#0000000D"), None),
+        "commandCenter.activeBackground" => (Hex("#FFFFFF14"), Hex("#00000014"), Key("menubar.selectionBackground")),
         "commandCenter.border" => (
             Transparent(&Key("titleBar.activeForeground"), 0.2),
             Transparent(&Key("titleBar.activeForeground"), 0.2),
             Key("contrastBorder"),
+        ),
+        "commandCenter.activeBorder" => (
+            Transparent(&Key("titleBar.activeForeground"), 0.3),
+            Transparent(&Key("titleBar.activeForeground"), 0.3),
+            Key("titleBar.activeForeground"),
         ),
         "activityBar.background" => (Hex("#333333"), Hex("#2C2C2C"), Hex("#000000")),
         "activityBar.foreground" => (Hex("#FFFFFF"), Hex("#FFFFFF"), Hex("#FFFFFF")),
@@ -990,8 +1024,10 @@ fn registry_default(key: &str, kind: ThemeKind) -> ColorValue {
         "editorOverviewRuler.wordHighlightStrongForeground" => (Hex("#C0A0C0CC"), Hex("#C0A0C0CC"), Hex("#C0A0C0CC")),
         "editor.selectionHighlightBorder" => (None, None, Key("contrastActiveBorder")),
         "editor.wordHighlightTextBorder" => (Key("editor.wordHighlightBorder"), Key("editor.wordHighlightBorder"), Key("editor.wordHighlightBorder")),
-        "editor.findMatchBackground" => (Hex("#515C6A"), Hex("#A8AC94"), None),
-        "editor.findMatchHighlightBackground" => (Hex("#EA5C0055"), Hex("#EA5C0055"), None),
+        // editorColors.ts (1.151.0, #352678): high contrast themes get the find match fills and foregrounds.
+        "editor.findMatchBackground" => (Hex("#515C6A"), Hex("#A8AC94"), Opaque(&Transparent(&Key("contrastActiveBorder"), 0.6), &Key("editor.background"))),
+        "editor.findMatchHighlightBackground" => (Hex("#EA5C0055"), Hex("#EA5C0055"), Transparent(&Key("contrastActiveBorder"), 0.35)),
+        "editor.findMatchForeground" | "editor.findMatchHighlightForeground" => (None, None, Hex("#FFFFFF")),
         "editor.findRangeHighlightBackground" => (Hex("#3a3d4166"), Hex("#b4b4b44d"), None),
         "editor.findMatchBorder" | "editor.findMatchHighlightBorder" | "editor.rangeHighlightBorder" => (None, None, Key("contrastActiveBorder")),
         "editor.findRangeHighlightBorder" => (None, None, Transparent(&Key("contrastActiveBorder"), 0.4)),
@@ -1233,6 +1269,8 @@ fn registry_default(key: &str, kind: ThemeKind) -> ColorValue {
         "scmGraph.historyItemHoverDefaultLabelForeground" => (Key("foreground"), Key("foreground"), Key("foreground")),
         "scmGraph.historyItemHoverDefaultLabelBackground" => (Key("badge.background"), Key("badge.background"), Key("badge.background")),
         "scmGraph.historyItemHoverLabelForeground" => (Key("panel.background"), Key("panel.background"), Key("panel.background")),
+        "scmGraph.historyItemHoverAdditionsForeground" => (Hex("#81B88B"), Hex("#587C0C"), Hex("#A1E3AD")),
+        "scmGraph.historyItemHoverDeletionsForeground" => (Hex("#C74E39"), Hex("#AD0707"), Hex("#C74E39")),
         "scmGraph.foreground1" => (Hex("#FFB000"), Hex("#FFB000"), Hex("#FFB000")),
         "scmGraph.foreground2" => (Hex("#DC267F"), Hex("#DC267F"), Hex("#DC267F")),
         "scmGraph.foreground3" => (Hex("#994F00"), Hex("#994F00"), Hex("#994F00")),
@@ -1322,7 +1360,9 @@ fn hc_light_default(key: &str) -> ColorValue {
         "window.activeBorder" => Key("contrastBorder"),
         "titleBar.activeBackground" => Hex("#FFFFFF"),
         "titleBar.activeForeground" => Hex("#292929"),
-        "commandCenter.foreground" => Key("titleBar.activeForeground"),
+        "menubar.selectionForeground" | "commandCenter.foreground" | "commandCenter.activeBorder" => Key("titleBar.activeForeground"),
+        "commandCenter.activeForeground" => Key("menubar.selectionForeground"),
+        "commandCenter.activeBackground" => Key("menubar.selectionBackground"),
         "commandCenter.border" => Key("contrastBorder"),
         "titleBar.inactiveForeground" => Hex("#292929"),
         "modernUI.shellBackground" => Key("titleBar.activeBackground"),
@@ -1434,6 +1474,9 @@ fn hc_light_default(key: &str) -> ColorValue {
         "editorOverviewRuler.wordHighlightStrongForeground" => Hex("#C0A0C0CC"),
         "editor.wordHighlightTextBorder" => Key("editor.wordHighlightBorder"),
         "editor.findMatchBorder" | "editor.findMatchHighlightBorder" | "editor.rangeHighlightBorder" => Key("contrastActiveBorder"),
+        "editor.findMatchBackground" => Opaque(&Transparent(&Key("contrastActiveBorder"), 0.69), &Key("editor.background")),
+        "editor.findMatchHighlightBackground" => Transparent(&Key("contrastActiveBorder"), 0.35),
+        "editor.findMatchForeground" | "editor.findMatchHighlightForeground" => Hex("#000000"),
         "editor.findRangeHighlightBorder" => Transparent(&Key("contrastActiveBorder"), 0.4),
         "editorWhitespace.foreground" => Hex("#CCCCCC"),
         "editorIndentGuide.background" => Key("editorWhitespace.foreground"),
@@ -1446,8 +1489,9 @@ fn hc_light_default(key: &str) -> ColorValue {
         "editorOverviewRuler.findMatchForeground" => Hex("#AB5A00"),
         "minimap.findMatchHighlight" => Key("editor.findMatchHighlightBorder"),
         "searchEditor.findMatchBackground" => Key("editor.findMatchHighlightBackground"),
-        "terminal.findMatchBackground" => Key("editor.findMatchBackground"),
-        "terminal.findMatchHighlightBackground" => Key("editor.findMatchHighlightBackground"),
+        // terminalColorRegistry.ts: the terminal keeps its own high contrast light fill, the other matches none.
+        "terminal.findMatchBackground" => Hex("#0F4A85"),
+        "terminal.findMatchHighlightBackground" => None,
         "searchEditor.findMatchBorder" => Key("editor.findMatchHighlightBorder"),
         "searchEditor.textInputBorder" => Key("input.border"),
         "editorOverviewRuler.wordHighlightTextForeground" => Key("editorOverviewRuler.selectionHighlightForeground"),
@@ -1491,6 +1535,8 @@ fn hc_light_default(key: &str) -> ColorValue {
         "scmGraph.historyItemHoverDefaultLabelForeground" => Key("foreground"),
         "scmGraph.historyItemHoverDefaultLabelBackground" => Key("badge.background"),
         "scmGraph.historyItemHoverLabelForeground" => Key("panel.background"),
+        "scmGraph.historyItemHoverAdditionsForeground" => Hex("#374E06"),
+        "scmGraph.historyItemHoverDeletionsForeground" => Hex("#AD0707"),
         "scmGraph.foreground1" => Hex("#FFB000"),
         "scmGraph.foreground2" => Hex("#DC267F"),
         "scmGraph.foreground3" => Hex("#994F00"),
@@ -1964,7 +2010,23 @@ mod tests {
         assert_eq!(theme.color("git.blame.editorDecorationForeground"), theme.color("editorInlayHint.foreground"));
     }
 
-    // Expected values: the reference workbench's --vscode-* variables per theme (port/results/pixels.md method).
+    // Solarized Light relies on the defaults in workbench/common/theme.ts (port/fixtures/theme-colors/slight.json).
+    #[test]
+    fn command_center_hover_uses_defaults_unless_the_theme_overrides_them() {
+        let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-solarized-light");
+        let solarized = load_theme(&[scan_extension(&folder, true).unwrap()], "Solarized Light").unwrap();
+        let dark = builtin_theme("Dark 2026");
+        for (key, default, overridden) in [
+            ("commandCenter.activeForeground", "#333333ff", "#bfbfbfff"),
+            ("commandCenter.activeBackground", "#00000014", "#ffffff0f"),
+            ("commandCenter.activeBorder", "#3333334d", "#333536ff"),
+        ] {
+            assert_eq!(solarized.color(key).map(hex).as_deref(), Some(default), "Solarized Light {key}");
+            assert_eq!(dark.color(key).map(hex).as_deref(), Some(overridden), "Dark 2026 {key}");
+        }
+    }
+
+    // Expected values: the reference workbench's --vscode-* variables per theme (port/results/appearance/pixels.md method).
     #[test]
     fn resolves_like_the_reference_workbench() {
         let cases = [
@@ -2028,6 +2090,11 @@ mod tests {
             ("Default High Contrast Light", "tab.activeForeground", "#292929ff"),
             // 2026-dark.json (1.150.0, #350022) outlines the current find match.
             ("Dark 2026", "editor.findMatchBorder", "#3994bcff"),
+            // 2026-dark.json (1.151.0, #353057): the tab strip and surface borders, the Modern UI panel border with them.
+            ("Dark 2026", "editorGroupHeader.tabsBorder", "#242526ff"),
+            ("Dark 2026", "surface.border", "#242526ff"),
+            ("Dark 2026", "modernPanel.border", "#242526ff"),
+            ("Dark 2026", "editor.border", "#242526ff"),
         ];
         for (theme, key, expected) in cases {
             assert_eq!(builtin_theme(theme).color(key).map(hex).as_deref(), Some(expected), "{theme} {key}");
@@ -2081,7 +2148,7 @@ mod tests {
         Some(Rgba { r: r / 255., g: g / 255., b: b / 255., a })
     }
 
-    // port/fixtures/theme-colors: the reference workbench's --vscode-* variables per theme (`port/tools/ref-dom colors:<key>`).
+    // port/fixtures/theme-colors: the reference workbench's --vscode-* variables per theme (`port/tools/reference/ref-dom colors:<key>`).
     // Each color the port resolves must equal the reference's; ids the port leaves unresolved are not painted by it.
     #[test]
     fn resolved_colors_match_the_reference_workbench_variables() {
@@ -2161,6 +2228,41 @@ mod tests {
         theme.set_customizations(&json!({ "editorGroupHeader.connectedTabsBackground": "#123456", "tab.divider": "#abcdef" }), &json!({}));
         assert_eq!(theme.color("editorGroupHeader.connectedTabsBackground").map(hex).as_deref(), Some("#123456ff"));
         assert_eq!(theme.color("tab.divider").map(hex).as_deref(), Some("#abcdefff"));
+    }
+
+    /// defaultThemeColors.test.ts "hc-black find match fills distinguish the current match and keep text readable" and
+    /// its hc-light case (1.151.0, #352678).
+    #[test]
+    fn high_contrast_find_match_fills_distinguish_the_current_match_and_keep_text_readable() {
+        for id in ["Default High Contrast", "Default High Contrast Light"] {
+            let theme = builtin_theme(id);
+            let background = theme.color("editor.background").unwrap();
+            let current = make_opaque(theme.color("editor.findMatchBackground").expect(id), background);
+            let other = make_opaque(theme.color("editor.findMatchHighlightBackground").expect(id), background);
+            let current_foreground = theme.color("editor.findMatchForeground").expect(id);
+            let other_foreground = theme.color("editor.findMatchHighlightForeground").expect(id);
+            let stacked_current = make_opaque(theme.color("editor.findMatchBackground").unwrap(), other);
+            let border = theme.color("editor.findMatchHighlightBorder").unwrap();
+            assert!(contrast_ratio(current, background) >= 3., "{id} current visible");
+            assert!(contrast_ratio(other, background) >= 1.5 && contrast_ratio(border, other) >= 3., "{id} other visible");
+            assert!(contrast_ratio(current, background) > contrast_ratio(other, background), "{id} current stands out");
+            assert!(contrast_ratio(current_foreground, current) >= 4.5 && contrast_ratio(other_foreground, other) >= 4.5, "{id} match text readable");
+            assert!(contrast_ratio(current_foreground, stacked_current) >= 4.5, "{id} overlapping match text readable");
+        }
+        // The other themes keep no match foreground: the syntax colors show through.
+        assert_eq!(builtin_theme("Dark Modern").color("editor.findMatchForeground"), None);
+        assert_eq!(builtin_theme("Light Modern").color("editor.findMatchHighlightForeground"), None);
+        let cases = [
+            ("Default High Contrast", "editor.findMatchBackground", "#914f0eff"),
+            ("Default High Contrast", "editor.findMatchHighlightBackground", "#f3851859"),
+            ("Default High Contrast", "editor.findMatchForeground", "#ffffffff"),
+            ("Default High Contrast Light", "editor.findMatchBackground", "#4f98d1ff"),
+            ("Default High Contrast Light", "editor.findMatchHighlightBackground", "#006bbd59"),
+            ("Default High Contrast Light", "editor.findMatchHighlightForeground", "#000000ff"),
+        ];
+        for (theme, key, expected) in cases {
+            assert_eq!(builtin_theme(theme).color(key).map(hex).as_deref(), Some(expected), "{theme} {key}");
+        }
     }
 
     /// defaultThemeColors.test.ts "Light 2026 dividers follow a customized tab.border unless tab.divider is customized".
@@ -2410,5 +2512,38 @@ mod tests {
         assert_eq!([theme.color("editor.background"), theme.theme_color("editor.background")].map(|color| hex(color.unwrap())), ["#123456ff", "#202020ff"]);
         theme.set_customizations(&json!({ "editor.background": "default" }), &json!({}));
         assert_eq!([theme.color("editor.background"), theme.theme_color("editor.background")].map(|color| hex(color.unwrap())), ["#1e1e1eff", "#202020ff"]);
+    }
+
+    /// colorThemeData.ts `error.invalidformat.tokenColors`, `error.cannotparse`, `error.plist.invalidformat` and
+    /// `error.cannotload` of a theme that cannot be read.
+    #[test]
+    fn theme_parse_errors_follow_the_display_language_pack() {
+        let _pack = crate::nls::test_pack::set(json!({
+            "vs/workbench/services/themes/common/colorThemeData": {
+                "error.invalidformat.tokenColors": "Problem beim Parsen der Farbdesign-Datei: {0}. Die Eigenschaft 'tokenColors' sollte entweder ein Array mit Farben oder ein Pfad zu einer TextMate-Designdatei sein",
+                "error.cannotparse": "Probleme beim Parsen der tmTheme-Datei: {0}",
+                "error.plist.invalidformat": "Problem beim Parsen der tmTheme-Datei: {0}. 'settings' ist kein Array.",
+                "error.cannotload": "Probleme beim Laden der tmTheme-Datei {0}: {1}",
+            },
+        }));
+        let folder = std::env::temp_dir().join(format!("rscode-theme-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("themes")).unwrap();
+        let themes = r#"[{ "id": "Bad", "label": "Bad", "uiTheme": "vs-dark", "path": "./themes/bad.json" }, { "id": "BadPlist", "label": "BadPlist", "uiTheme": "vs-dark", "path": "./themes/plain.tmTheme" }, { "id": "BadXml", "label": "BadXml", "uiTheme": "vs-dark", "path": "./themes/broken.tmTheme" }, { "id": "Missing", "label": "Missing", "uiTheme": "vs-dark", "path": "./themes/missing.json" }]"#;
+        std::fs::write(folder.join("package.json"), format!(r#"{{ "name": "t", "publisher": "p", "version": "1.0.0", "engines": {{ "vscode": "*" }}, "contributes": {{ "themes": {themes} }} }}"#)).unwrap();
+        std::fs::write(folder.join("themes/bad.json"), r#"{ "colors": {}, "tokenColors": 5 }"#).unwrap();
+        std::fs::write(folder.join("themes/plain.tmTheme"), r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>name</key><string>x</string></dict></plist>"#).unwrap();
+        std::fs::write(folder.join("themes/broken.tmTheme"), "not a plist").unwrap();
+        std::fs::write(folder.join("themes/missing.json"), r#"{ "colors": {}, "tokenColors": "./gone.tmTheme" }"#).unwrap();
+        let extension = scan_extension(&folder, false).unwrap();
+        let message = |id: &str| match load_theme(std::slice::from_ref(&extension), id) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{id} loads"),
+        };
+        assert!(message("Bad").starts_with("Problem beim Parsen der Farbdesign-Datei: "), "{}", message("Bad"));
+        assert!(message("BadPlist").starts_with("Problem beim Parsen der tmTheme-Datei: "), "{}", message("BadPlist"));
+        assert!(message("BadXml").starts_with("Probleme beim Parsen der tmTheme-Datei: "), "{}", message("BadXml"));
+        assert!(message("Missing").starts_with("Probleme beim Laden der tmTheme-Datei "), "{}", message("Missing"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

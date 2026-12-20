@@ -11,14 +11,14 @@ use super::Workbench;
 use super::comment_node::{REACTIONS_ROW, comment_text};
 use super::comment_thread_floating_layout::{
     BesideLines, ChosenSize, ConnectorDirection, ContentHeights, ContentWidths, EDGE_MARGIN, Layout, MIN_HEIGHT, Obstacle, OutlineCorner, PlacementRequest, Point, Rect, Size, SizeModel, SizeRange, Span, centered_top, clamp, connector_path,
-    default_floating_widget_width, floating_widget_placement, is_in_the_way_of, placement_beside_lines, rects_intersect, reveal_scroll_top, rows_outline, should_dock_floating_widgets, view_zone_offset,
+    default_floating_widget_width, floating_widget_placement, is_in_the_way_of, placement_beside_lines, rects_intersect, reveal_scroll_top, rise_to_show_bottom, rows_outline, should_dock_floating_widgets, view_zone_offset,
     width_beside_code,
 };
 use super::list_scroll::ListId;
 use super::comment_thread_widget::{BODY_LINE, COMMENT_CHROME, EDIT_FORM, Place, REPLY_EDITOR_FORM, ThreadWidget, additional_actions, comment_thread_label, floating_additional_actions_height};
 use super::peek_view::UI_FONT;
 use crate::editor::injected_text::InjectionOwner;
-use crate::editor::{OpenEditor, Position, Scroll, Viewport, column_x};
+use crate::editor::{OpenEditor, Position, Scroll, Viewport};
 use crate::menus::{MenuAction, MenuId, menu_actions};
 
 #[cfg(test)]
@@ -461,10 +461,9 @@ impl CodeGeometry<'_> {
     /// `visibleColumnFromColumn` of the view line's content, which holds injected text as chars: a color box's
     /// injection is one no-break space (colorDetector.ts); the others are taken as wide as they draw.
     fn estimated_columns(&self, line: usize) -> f32 {
-        let document = self.editor.document();
-        let text = &document.lines[line];
+        let count = self.editor.document().lines[line].chars().count();
         let injected: f32 = self.editor.injected_text_on(line).iter().map(|injection| if injection.owner == InjectionOwner::Color { 1. } else { injection.columns }).sum();
-        column_x(text, text.chars().count(), document.indentation.tab_size) + injected
+        self.editor.column_x_of(line, count) + injected
     }
 }
 
@@ -582,19 +581,31 @@ impl Item<'_> {
         Size { width, height: self.floating.size.height(self.content.heights(width), chosen_height) }
     }
 
-    /// `_applySize`: a docked widget spans the code area.
-    fn apply_size(&mut self, frame: EditorFrame) {
-        let Some(layout) = self.floating.layout else { return };
+    /// `_applySize`: a docked widget spans the code area. Returns how far a grown docked widget must scroll the editor
+    /// to show its bottom.
+    fn apply_size(&mut self, frame: EditorFrame) -> f32 {
+        let Some(layout) = self.floating.layout else { return 0. };
         let range = self.floating.size.width_range(self.content.widths);
         let width = self.set_width(if self.floating.docked { frame.right - 2. * EDGE_MARGIN } else { layout.width }, range);
         let heights = self.content.heights(width);
+        if self.floating.size.is_growing(heights) {
+            self.floating.size.fit_editor_height(frame.editor_size().height);
+        }
+        let previous = self.floating.size.growth();
         let growth_changed = self.floating.size.update_growth(heights);
         let height = self.set_height(self.floating.size.height(heights, self.chosen_height(&layout)), heights);
-        // A docked widget grows down, moving the code below it down.
+        let grew = self.floating.size.growth() > previous;
+        // A docked widget grows down, moving the code below it down. A floating one moves up instead.
         if growth_changed && !self.floating.docked {
             let code = self.code_span();
             self.floating.size.update_upward_shift(layout.offset_top, code, height, frame.view.top, frame.view.bottom - frame.view.top);
         }
+        if !(grew && self.floating.docked) {
+            return 0.;
+        }
+        let viewport_height = frame.view.bottom - frame.view.top;
+        let top = self.document_top(&layout, height, frame) - frame.view.top;
+        if top < viewport_height { rise_to_show_bottom(top, height, viewport_height) } else { 0. }
     }
 
     /// `_render` without drawing: where the widget is now.
@@ -819,8 +830,9 @@ impl Workbench {
     /// `_render` and the pending `_show` placements of the floating widgets of the active editor, of a diff's side
     /// without the focus, and of a multi diff editor's file sides.
     pub(super) fn lay_out_floating_comment_widgets(&mut self, window: &Window) {
-        // A focused reply's editor is the active one; the widgets stay with the pane's editor.
-        let active = self.editors.pane_editor().map(|active| FloatingHost::of(active, self.pane_editor_viewport()));
+        // A focused reply's editor is the active one; the widgets stay with the pane's editor. A multi diff file side
+        // is as tall as its content: its widgets are laid out in the list (`lay_out_multi_diff_floating_widgets`).
+        let active = self.editors.pane_editor().filter(|active| self.editors.multi_diff_side(active.model_id).is_none()).map(|active| FloatingHost::of(active, self.pane_editor_viewport()));
         let unfocused = self.diff_unfocused_floating_host();
         for host in [active, unfocused].into_iter().flatten() {
             self.lay_out_floating_widgets_in(&host, window);
@@ -833,10 +845,29 @@ impl Workbench {
     pub(super) fn lay_out_floating_widgets_in(&mut self, host: &FloatingHost, window: &Window) -> f32 {
         let model_id = host.model_id;
         let mut contents = Vec::new();
-        for widget in &self.comments.widgets {
-            if widget.model_id == model_id && matches!(widget.place, Place::Floating(_)) {
-                contents.push(self.floating_content(widget.controller, widget.thread, window));
+        // Measure the text and actions once per widget. Only a reply editor can
+        // change its height here, so adjust the fixed part by the height delta.
+        for index in 0..self.comments.widgets.len() {
+            let widget = &self.comments.widgets[index];
+            if widget.model_id != model_id {
+                continue;
             }
+            let Place::Floating(floating) = &widget.place else { continue };
+            let (controller, thread) = (widget.controller, widget.thread);
+            let mut content = self.floating_content(controller, thread, window);
+            if let Some(content) = content.as_mut()
+                && self.comment_form(controller, thread, None).is_some()
+                && self.comment_thread(controller, thread).is_some_and(|thread| thread.can_reply != false)
+            {
+                let heights = content.heights(floating.width.max(1.));
+                let Place::Floating(floating) = &mut self.comments.widgets[index].place else { unreachable!() };
+                if floating.size.is_growing(heights) {
+                    floating.size.fit_editor_height(host.frame().editor_size().height);
+                }
+                let room = floating.size.room_below_comments(heights);
+                content.fixed += self.limit_reply_growth(controller, thread, room);
+            }
+            contents.push(content);
         }
         if contents.is_empty() {
             return 0.;
@@ -863,6 +894,7 @@ impl Workbench {
         }
         items.sort_by(|a, b| a.code_span().top.total_cmp(&b.code_span().top));
         let mut undocked = Vec::new();
+        let mut docked_rise: f32 = 0.;
         for (index, item) in items.iter_mut().enumerate() {
             // `_updateDocking`: the editor's width and font decide whether a shown widget is docked.
             let dock = item.should_dock(frame);
@@ -884,7 +916,7 @@ impl Workbench {
                 item.floating.size.capture_editor_size(Size { width: frame.editor_size().width, height: editor_size.height });
             }
             if item.floating.layout.is_some() && resizing != Some(item.key) {
-                item.apply_size(frame);
+                docked_rise = docked_rise.max(item.apply_size(frame));
             }
             item.update_position(frame);
         }
@@ -965,6 +997,11 @@ impl Workbench {
             let whole_lines = resizing == Some(key);
             self.comments.floating.dock_zones_changed |= show_dock_zone(editor, &mut floating.dock_zone, wanted, whole_lines, line_height);
         }
+        if docked_rise > 0.
+            && let Some(editor) = self.editors.code_editor_mut(model_id)
+        {
+            editor.set_scroll(editor.scroll.top + docked_rise, editor.scroll.left, viewport);
+        }
         if let Some(delta) = room_scroll {
             if let Some(input) = self.active_multi_diff_mut() {
                 input.scroll_top += delta;
@@ -996,8 +1033,8 @@ impl Workbench {
         let reply_minimum = match (can_reply, replying) {
             (false, _) => 0.,
             (true, false) => {
-                let prompt = if thread.comments.is_empty() { "Type a new comment" } else { "Reply..." };
-                FORM_MARGINS + ui(prompt, gpui::FontWeight::NORMAL) + REPLY_BUTTON_CHROME
+                let prompt = super::comment_thread_widget::comment_prompt(thread);
+                FORM_MARGINS + ui(&prompt, gpui::FontWeight::NORMAL) + REPLY_BUTTON_CHROME
             }
             (true, true) => {
                 let buttons = menu_actions(&self.menus, MenuId::CommentThreadActions, &context).into_iter().filter_map(|action| match action {
@@ -1097,7 +1134,7 @@ impl Workbench {
 
     /// Where the widgets of editor `model_id` show: the active editor, a diff's original side or a multi diff file side.
     fn floating_host(&self, model_id: u32, window: &Window) -> Option<FloatingHost> {
-        if let Some(active) = self.editors.pane_editor().filter(|active| active.model_id == model_id) {
+        if let Some(active) = self.editors.pane_editor().filter(|active| active.model_id == model_id && self.editors.multi_diff_side(model_id).is_none()) {
             return Some(FloatingHost::of(active, self.pane_editor_viewport()));
         }
         if let Some(unfocused) = self.diff_unfocused_floating_host().filter(|host| host.model_id == model_id) {
@@ -1410,6 +1447,7 @@ impl Workbench {
             }))
             // `_onMouseWheel`: a wheel the comments don't take scrolls the editor; the widget moves with the code.
             .on_scroll(cx.listener(|workbench, event: &ScrollEvent, window, cx| workbench.editor_wheel(event, window, cx)))
+            .on_pinch(self.editor_pinch(widget.model_id, cx))
             .child(head)
             .child(body)
             .children(self.floating_sashes(key, floating, cx));

@@ -1,14 +1,13 @@
 //! platform/webview on Linux: a WebKitGTK view in a GTK offscreen window, loading upstream's host page
 //! (src/vs/workbench/contrib/webview/browser/pre/index.html) as macos.rs does. GPUI draws the view's pixels from a
 //! dynamic texture and hands it the pointer and the keys over its box, on X11 and Wayland alike: a Wayland surface cannot
-//! hold another client's (port/notes.md milestone 23, "Webviews"). WebKitGTK refuses a scheme handler on `https`, so a
-//! TLS proxy on loopback, set as the view's https proxy, stands in for the service worker: it answers
-//! `https://*.vscode-webview.vscode-cdn.net` and `https://*.vscode-resource.vscode-cdn.net` with a certificate the
-//! view's context trusts for those hosts only, and tunnels every other host. A script message handler stands in for the
-//! window `message` event, as on macOS. GTK runs on GPUI's main thread, iterated by `pump_gtk`.
+//! hold another client's (port/notes.md milestone 23, "Webviews"). A WebKitGTK custom URI scheme (`vscode-webview`)
+//! serves the host page directly. WebKitGTK refuses a scheme handler on `https`, so a TLS proxy on loopback, set as
+//! the view's https proxy, stands in for the service worker on `https://*.vscode-resource.vscode-cdn.net` with a
+//! certificate the view's context trusts for resource hosts only, and tunnels every other host. A script message handler
+//! stands in for the window `message` event, as on macOS. GTK runs on GPUI's main thread, iterated by `pump_gtk`.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
@@ -17,8 +16,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_openssl::SslStream;
+use base64::Engine;
 use futures::channel::oneshot;
-use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use gpui::{
     AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent,
     Window, canvas, point, prelude::*, px, size,
@@ -32,22 +32,26 @@ use openssl::x509::X509;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub use std::rc::Rc as Retained;
 use webkit2gtk::{
-    NetworkProxyMode, NetworkProxySettings, SecurityManagerExt, SettingsExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt,
-    WebViewExt, WebsiteDataManagerExt,
+    NetworkProxyMode, NetworkProxySettings, SecurityManagerExt, SettingsExt, URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
+    UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt, WebViewExt, WebsiteDataManagerExt,
 };
 use x11::xlib;
 
-use super::{BRIDGE_SCRIPT, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, PAGE_KEY, RESOURCE_AUTHORITY, Resources, Response, Webview, is_host_page, is_subdomain, reason};
 
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
+
+mod pump;
 
 thread_local! {
     static SUPPORTED: OnceCell<bool> = const { OnceCell::new() };
     /// Every live view, for `pump_gtk` to upload what GTK painted and to hand keys to the one with the keyboard.
     static VIEWS: RefCell<Vec<Weak<Offscreen>>> = const { RefCell::new(Vec::new()) };
-    /// Set while a key the page left unhandled goes back through GPUI (`dispatch_page_keystroke`).
-    static PAGE_KEY: Cell<bool> = const { Cell::new(false) };
+    /// The straight-alpha rows `Offscreen::upload` hands GPUI. Every upload runs on this thread, one after another
+    /// (`upload_painted`), so the views share one buffer, as large as the largest region, kept between uploads so a
+    /// frame allocates nothing and freed with the last view.
+    static PIXELS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// GTK lives on the thread that initialized it: GPUI's main thread, which unit tests do not run on.
@@ -59,7 +63,7 @@ pub fn supported() -> bool {
 /// desktop with `WAYLAND_DISPLAY` unset still offers GTK `wayland-0`), so message boxes can be transient for GPUI's
 /// window (`gpui_x_window`).
 fn init_gtk() -> bool {
-    if !gtk::is_initialized() && gpui::guess_compositor() == "X11" {
+    if !gtk::is_initialized() && crate::guess_compositor() == "X11" {
         gdk::set_allowed_backends("x11");
     }
     gtk::init().is_ok()
@@ -72,31 +76,75 @@ pub fn pump_gtk(cx: &mut App) {
         if PAGE_KEY.get() {
             return;
         }
-        let Some(view) = live_views().into_iter().find(|view| view.state.borrow().keyboard && view.state.borrow().window == Some(Window::window_handle(window))) else { return };
-        if view.send_key(&event.keystroke) {
+        let Some(view) = keyboard_view(window) else { return };
+        if view.deliver(&event.keystroke) {
             cx.stop_propagation();
         }
     })
     .detach();
-    // shortcut: polls every 8 ms; hand glib's poll fds to GPUI's loop if the wakeups show up in power use.
+    // GTK's events run as soon as one of GLib's poll fds is ready, a GLib timeout is due, or GPUI hands
+    // GTK something (`pump::nudge_pump`); at least every 50 ms, and every 8 ms while there is no doorbell.
     cx.spawn(async move |cx| {
+        let mut pump = pump::Pump::new(Duration::from_millis(8));
         loop {
             if SUPPORTED.with(|supported| supported.get() == Some(&true)) {
                 let context = glib::MainContext::default();
-                while context.iteration(false) {}
+                let mut dispatched = false;
+                while context.iteration(false) {
+                    dispatched = true;
+                }
                 cx.update(upload_painted);
+                pump.ran(&context, dispatched);
             }
-            cx.background_executor().timer(Duration::from_millis(8)).await;
+            pump.wait(cx.background_executor()).await;
         }
     })
     .detach();
 }
 
-/// A key the host page left unhandled (`did-keydown`), dispatched in GPUI without going back to the view.
-pub fn dispatch_page_keystroke(window: &mut Window, keystroke: Keystroke, cx: &mut App) {
-    PAGE_KEY.set(true);
-    window.dispatch_keystroke(keystroke, cx);
-    PAGE_KEY.set(false);
+/// Whether `keystroke`, which GPUI received in `window`, goes to the page of the webview with the keyboard there
+/// (`pump_gtk`) rather than to the workbench's keybindings. The page hands every key back as `did-keydown` (index.html
+/// `handleInnerKeydown`), which reaches the keybindings through `dispatch_page_keystroke`, as upstream's webviews do.
+/// GPUI runs every keystroke interceptor whatever an earlier one did, so `pump_gtk`'s `stop_propagation` keeps the key
+/// from GPUI's keymap but not from the workbench's keybindings, an interceptor too, which skip it here: dispatched on
+/// the way in as well, a key ran its binding twice (Ctrl+V pasted twice, Ctrl+Z undid twice).
+pub fn page_takes_keystroke(keystroke: &Keystroke, window: &Window) -> bool {
+    if PAGE_KEY.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_KEYBOARD_WINDOW.get() == Some(window.window_handle()) {
+        return takes_key(keystroke, true);
+    }
+    keyboard_view(window).is_some_and(|view| takes_key(keystroke, view.web.window().is_some()))
+}
+
+/// The view with the keyboard in `window`, the one `pump_gtk` hands its keys to: `page_takes_keystroke` asks about the
+/// same view, so the workbench skips exactly the keys that view takes.
+fn keyboard_view(window: &Window) -> Option<Rc<Offscreen>> {
+    live_views().into_iter().find(|view| {
+        let state = view.state.borrow();
+        state.keyboard && state.window == Some(window.window_handle())
+    })
+}
+
+/// Whether the view with the keyboard takes `keystroke` from GPUI: `pump_gtk` stops the keys `Offscreen::send_key`
+/// presses in the view, those GTK has a key value for, once the view has a GDK window (`realized`). Any other key (a
+/// lone modifier, one GTK cannot name) stays with GPUI and the workbench's keybindings.
+fn takes_key(keystroke: &Keystroke, realized: bool) -> bool {
+    realized && gdk_keyval(keystroke).is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The window whose keys a webview's page takes in tests, which have no GTK and so no view.
+    static TEST_KEYBOARD_WINDOW: std::cell::Cell<Option<AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives the keys of `window` to a webview's page in a test, as a view with the keyboard there would take them.
+#[cfg(test)]
+pub fn set_test_keyboard_window(window: Option<AnyWindowHandle>) {
+    TEST_KEYBOARD_WINDOW.set(window);
 }
 
 fn live_views() -> Vec<Rc<Offscreen>> {
@@ -110,7 +158,7 @@ fn live_views() -> Vec<Rc<Offscreen>> {
 fn upload_painted(cx: &mut App) {
     for view in live_views() {
         let Some(handle) = view.state.borrow().window.filter(|_| view.state.borrow().damage.is_some()) else { continue };
-        let _ = handle.update(cx, |_, window, _| view.upload(window));
+        let _ = handle.update(cx, |_, window, cx| view.upload(window, cx));
     }
 }
 
@@ -119,14 +167,20 @@ pub struct Offscreen {
     web: webkit2gtk::WebView,
     window: gtk::OffscreenWindow,
     state: RefCell<OffscreenState>,
+    /// The keys typed since the last press until its page reports it (`PressOrder`).
+    order: RefCell<press_order::PressOrder<Keystroke>>,
 }
 
 #[derive(Default)]
 struct OffscreenState {
     /// The GPUI window the view was last placed in.
     window: Option<AnyWindowHandle>,
+    /// The GPUI view whose paint paints the texture, which draws again for a new texture.
+    painted_in: Option<gpui::EntityId>,
     /// GPUI's scale over GTK's: GTK pixels per GPUI pixel, the page's zoom.
     zoom: f64,
+    /// The size `show` last gave the view, in GTK pixels (`resize_to`).
+    size: Option<(i32, i32)>,
     /// The part of the view GPUI shows, in device pixels from the view's origin, and the texture holding it.
     shown: Bounds<DevicePixels>,
     texture: Option<(DynamicTexture, gpui::Size<DevicePixels>)>,
@@ -137,19 +191,53 @@ struct OffscreenState {
     pressed: bool,
 }
 
+impl OffscreenState {
+    /// Whether this view gives up the keyboard when `taker` gets it: a window has one focused element, as upstream's
+    /// document has one focused iframe. A view not placed yet has no window to share.
+    fn loses_keyboard_to(&self, taker: &OffscreenState) -> bool {
+        self.keyboard && self.window.is_some() && self.window == taker.window
+    }
+}
+
 impl Drop for Offscreen {
     fn drop(&mut self) {
         if let Some((texture, _)) = self.state.get_mut().texture.take() {
             texture.remove();
         }
+        // With the last view gone nothing uploads until a webview opens again, so the shared rows go too. The
+        // `try_` forms keep a view dropped while the thread's locals are torn down from panicking.
+        let last = VIEWS.try_with(|views| views.try_borrow().is_ok_and(|views| views.iter().all(|view| view.strong_count() == 0))).unwrap_or(false);
+        if last {
+            let _ = PIXELS.try_with(|pixels| {
+                if let Ok(mut pixels) = pixels.try_borrow_mut() {
+                    *pixels = Vec::new();
+                }
+            });
+        }
     }
+}
+
+/// Whether a view `show` last gave the size in `given` takes `size` as a new one, which `given` then holds. Weighed
+/// against the size given rather than the one GTK reports: on a Wayland compositor without server-side decorations
+/// (Weston, for one) GTK decorates the offscreen window on the client, and `gtk_window_get_size` leaves the decorations'
+/// margins out (751x879 for 803x931). Every GPUI frame then resized the view to the size it already had, and GTK's
+/// relayout damaged the whole page: a full upload and one more GPUI frame for each frame GPUI drew, idle included.
+fn resize_to(given: &mut Option<(i32, i32)>, size: (i32, i32)) -> bool {
+    given.replace(size) != Some(size)
 }
 
 impl Offscreen {
     fn new(web: webkit2gtk::WebView) -> Rc<Self> {
         let window = gtk::OffscreenWindow::new();
+        // An alpha visual and no theme background let the editor show through the transparent page, as through
+        // upstream's transparent iframe; without them GTK paints Adwaita's light gray behind the page.
+        if let Some(visual) = WidgetExt::screen(&window).and_then(|screen| screen.rgba_visual()) {
+            window.set_visual(Some(&visual));
+        }
+        window.set_app_paintable(true);
         window.add(&web);
-        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }) });
+        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), order: RefCell::default() });
+        view.follow_press_reports();
         let weak = Rc::downgrade(&view);
         view.window.connect_damage_event(move |window, event| {
             let Some(view) = weak.upgrade() else { return false };
@@ -165,31 +253,58 @@ impl Offscreen {
         view
     }
 
+    /// macos.rs `hide` (`setHidden:`), as a hidden webview's iframe stops rendering upstream: the offscreen window is
+    /// unmapped, so WebKit takes the page as not visible (WebKitWebViewBase's unmap drops `ActivityState::IsVisible`)
+    /// and stops its animation frames and painting until `show` maps it again. A view left mapped kept painting while
+    /// its panel was hidden: a spinner in a background tab woke GTK, the upload and GPUI's frames at the display's rate.
+    /// The view gives the keyboard back first, as a hidden view always did.
+    fn hide(self: &Rc<Self>) {
+        self.release_keyboard();
+        if self.window.is_visible() {
+            self.window.hide();
+            pump::nudge_pump();
+        }
+    }
+
     /// Sizes the view to `frame` and shows its part inside `clip`, all in GPUI window coordinates; the pointer reaches
     /// the view over `hit_rects` only, never over `hole`, which the view also leaves undrawn.
     fn show(self: &Rc<Self>, window: &mut Window, frame: Bounds<Pixels>, clip: Bounds<Pixels>, hit_rects: Vec<Bounds<Pixels>>, hole: Option<Bounds<Pixels>>, cx: &mut App) {
+        // A view `hide` unmapped is mapped again: WebKit paints it anew, into `damage`.
+        if !self.window.is_visible() {
+            self.window.show();
+            pump::nudge_pump();
+        }
         let scale = window.scale_factor();
         let zoom = f64::from(scale) / f64::from(self.window.scale_factor());
         let gtk_size = |pixels: Pixels| ((f64::from(f32::from(pixels)) * zoom).round() as i32).max(1);
         let (width, height) = (gtk_size(frame.size.width), gtk_size(frame.size.height));
-        if self.window.size() != (width, height) {
+        if resize_to(&mut self.state.borrow_mut().size, (width, height)) {
+            pump::nudge_pump();
             self.web.set_size_request(width, height);
             self.window.resize(width, height);
         }
         let device = |pixels: Pixels| DevicePixels((f32::from(pixels) * scale).round() as i32);
         let visible = clip.intersect(&frame);
         let shown = Bounds::new(point(device(visible.origin.x - frame.origin.x), device(visible.origin.y - frame.origin.y)), size(device(visible.size.width), device(visible.size.height)));
-        {
+        let placed_with_keyboard = {
             let mut state = self.state.borrow_mut();
-            state.window = Some(Window::window_handle(window));
+            let handle = Some(Window::window_handle(window));
+            let moved = std::mem::replace(&mut state.window, handle) != handle;
             if state.zoom != zoom {
                 state.zoom = zoom;
                 self.web.set_zoom_level(zoom);
+                pump::nudge_pump();
             }
             if state.shown != shown {
                 state.shown = shown;
                 state.damage = Some(shown);
             }
+            moved && state.keyboard
+        };
+        // It took the keyboard before it was placed in this window (the first placement, or a move from another window), so
+        // a view here may still have it.
+        if placed_with_keyboard {
+            self.release_other_views();
         }
         let pieces = |rects: &[Bounds<Pixels>]| -> Vec<Bounds<Pixels>> { rects.iter().map(|rect| rect.intersect(&visible)).filter(|rect| !rect.is_empty()).flat_map(|rect| subtract(rect, hole)).collect() };
         let (painted, hit) = (pieces(&[visible]), pieces(&hit_rects));
@@ -197,6 +312,7 @@ impl Offscreen {
         let mut element = canvas(
             move |_, window, _| hit.iter().map(|rect| window.insert_hitbox(*rect, HitboxBehavior::BlockMouse)).collect::<Vec<Hitbox>>(),
             move |_, hitboxes, window, _| {
+                view.state.borrow_mut().painted_in = Some(window.current_view());
                 if let Some((texture, _)) = view.state.borrow().texture {
                     let shown = view.state.borrow().shown;
                     let logical = |pixels: DevicePixels| px(pixels.0 as f32 / scale);
@@ -232,34 +348,25 @@ impl Offscreen {
                 (std::mem::replace(&mut state.hovered, hovered), state.pressed)
             };
             if hovered || pressed {
-                view.send_pointer(gdk::ffi::GDK_MOTION_NOTIFY, event.position - origin, 0, event.modifiers);
+                // Only a press the view received makes a drag: a button pressed outside it and dragged over it is a hover, as
+                // X's implicit grab keeps such a move from the view.
+                view.send_pointer(gdk_pointer(Pointer::Move { held: event.pressed_button.filter(|_| pressed) }, event.modifiers), event.position - origin);
             } else if was_hovered {
-                view.send_pointer(gdk::ffi::GDK_LEAVE_NOTIFY, event.position - origin, 0, event.modifiers);
+                view.send_pointer(gdk_pointer(Pointer::Leave, event.modifiers), event.position - origin);
             }
         });
-        let (view, boxes) = (self.clone(), hitboxes.clone());
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || !over(&boxes, window) {
-                return;
-            }
-            cx.stop_propagation();
+        let view = self.clone();
+        on_press(window, hitboxes.clone(), move |event, _, _| {
             view.take_keyboard();
             view.state.borrow_mut().pressed = true;
-            let button = gdk_button(event.button);
-            view.send_pointer(gdk::ffi::GDK_BUTTON_PRESS, event.position - origin, button, event.modifiers);
-            // GTK follows a second and a third press with its double and triple press events.
-            match event.click_count {
-                2 => view.send_pointer(gdk::ffi::GDK_DOUBLE_BUTTON_PRESS, event.position - origin, button, event.modifiers),
-                3 => view.send_pointer(gdk::ffi::GDK_TRIPLE_BUTTON_PRESS, event.position - origin, button, event.modifiers),
-                _ => {}
-            }
+            view.send_pointer(gdk_pointer(Pointer::Down { button: event.button }, event.modifiers), event.position - origin);
         });
         let view = self.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
             if phase != DispatchPhase::Bubble || !std::mem::take(&mut view.state.borrow_mut().pressed) {
                 return;
             }
-            view.send_pointer(gdk::ffi::GDK_BUTTON_RELEASE, event.position - origin, gdk_button(event.button), event.modifiers);
+            view.send_pointer(gdk_pointer(Pointer::Up { button: event.button }, event.modifiers), event.position - origin);
         });
         let (view, boxes) = (self.clone(), hitboxes);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -269,7 +376,7 @@ impl Offscreen {
             cx.stop_propagation();
             // GDK's smooth deltas count lines down and right; WebKitGTK scrolls 40 pixels per line.
             let (x, y) = match event.delta {
-                ScrollDelta::Lines(lines) => (-f64::from(lines.x), -f64::from(lines.y)),
+                ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => (-f64::from(lines.x), -f64::from(lines.y)),
                 ScrollDelta::Pixels(pixels) => (-f64::from(f32::from(pixels.x)) / 40., -f64::from(f32::from(pixels.y)) / 40.),
             };
             view.send_scroll(event.position - origin, x, y, event.modifiers);
@@ -277,8 +384,9 @@ impl Offscreen {
     }
 
     /// Copies what GTK painted inside the shown part into the texture.
-    fn upload(&self, window: &mut Window) {
-        let mut state = self.state.borrow_mut();
+    fn upload(&self, window: &mut Window, cx: &mut App) {
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
         let Some(damage) = state.damage.take() else { return };
         let shown = state.shown;
         if shown.is_empty() {
@@ -289,26 +397,37 @@ impl Offscreen {
         if region.is_empty() {
             return;
         }
-        let Some((bytes, stride)) = self.read(region) else { return };
-        if rebuild {
-            if let Some((texture, _)) = state.texture.take() {
-                window.remove_dynamic_texture(texture);
+        PIXELS.with_borrow_mut(|pixels| {
+            let Some(stride) = self.read(region, pixels) else { return };
+            if rebuild {
+                if let Some((texture, _)) = state.texture.take() {
+                    window.remove_dynamic_texture(texture);
+                }
+                state.texture = window.create_dynamic_texture(shown.size, pixels, stride).ok().map(|texture| (texture, shown.size));
+                // The view painting the texture paints the new one; the rest of the window is as it was.
+                match state.painted_in {
+                    Some(view) => cx.notify(view),
+                    None => window.refresh(),
+                }
+                return;
             }
-            state.texture = window.create_dynamic_texture(shown.size, &bytes, stride).ok().map(|texture| (texture, shown.size));
-            window.refresh();
-            return;
-        }
-        let (texture, _) = state.texture.expect("not rebuilt");
-        let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
-        if window.update_dynamic_texture(texture, at, &bytes, stride).is_err() {
-            // The renderer still holds earlier uploads; this region goes again after the next frame.
-            state.damage = Some(region);
-        }
+            let (texture, _) = state.texture.expect("not rebuilt");
+            let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
+            if window.update_dynamic_texture(texture, at, pixels, stride).is_err() {
+                // The renderer still holds earlier uploads; this region goes again after the next frame.
+                state.damage = Some(region);
+            }
+        });
     }
 
-    /// The view's pixels in `region` (device pixels) as straight-alpha BGRA rows, and their stride.
-    fn read(&self, region: Bounds<DevicePixels>) -> Option<(Vec<u8>, u32)> {
+    /// The view's pixels in `region` (device pixels) as straight-alpha BGRA rows into `out`, and their stride. GTK
+    /// paints an offscreen window into an image surface in device pixels, whose rows are copied straight out of it;
+    /// any other surface is painted into one first.
+    fn read(&self, region: Bounds<DevicePixels>, out: &mut Vec<u8>) -> Option<u32> {
         let surface = self.window.surface()?;
+        if let Some(stride) = read_image(&surface, region, out) {
+            return Some(stride);
+        }
         let mut image = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, region.size.width.0, region.size.height.0).ok()?;
         {
             let context = gtk::cairo::Context::new(&image).ok()?;
@@ -321,34 +440,40 @@ impl Offscreen {
         }
         image.flush();
         let stride = image.stride() as u32;
-        let mut bytes = image.data().ok()?.to_vec();
-        // Cairo's ARGB32 is BGRA in memory, premultiplied; GPUI's sprites take straight alpha.
-        for pixel in bytes.chunks_exact_mut(4) {
-            let alpha = u32::from(pixel[3]);
-            if alpha != 0 && alpha != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = (u32::from(*channel) * 255 / alpha).min(255) as u8;
-                }
-            }
-        }
-        Some((bytes, stride))
+        out.clear();
+        out.extend_from_slice(&image.data().ok()?);
+        unpremultiply_bgra(out);
+        Some(stride)
     }
 
     fn take_keyboard(&self) {
         if std::mem::replace(&mut self.state.borrow_mut().keyboard, true) {
             return;
         }
+        self.release_other_views();
         self.send_focus(true);
         self.web.grab_focus();
     }
 
-    fn release_keyboard(&self) {
+    /// Takes the keyboard from the window's other views: `keyboard_view` hands the keys to the first view that has it.
+    fn release_other_views(&self) {
+        for view in live_views() {
+            if !std::ptr::eq(&*view, self) && view.state.borrow().loses_keyboard_to(&self.state.borrow()) {
+                view.release_keyboard();
+            }
+        }
+    }
+
+    fn release_keyboard(self: &Rc<Self>) {
+        // Keys typed for the page before it gave the keyboard up are still its own.
+        self.release_held_keys();
         if std::mem::replace(&mut self.state.borrow_mut().keyboard, false) {
             self.send_focus(false);
         }
     }
 
-    fn send_pointer(&self, kind: gdk::ffi::GdkEventType, position: gpui::Point<Pixels>, button: u32, modifiers: gpui::Modifiers) {
+    fn send_pointer(&self, pointer: GdkPointer, position: gpui::Point<Pixels>) {
+        let GdkPointer { kind, button, state } = pointer;
         let Some(target) = self.web.window() else { return };
         let zoom = self.state.borrow().zoom;
         let (x, y) = (f64::from(f32::from(position.x)) * zoom, f64::from(f32::from(position.y)) * zoom);
@@ -359,7 +484,7 @@ impl Offscreen {
             match kind {
                 gdk::ffi::GDK_MOTION_NOTIFY => {
                     let motion = &mut (*event).motion;
-                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, gdk_state(modifiers));
+                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, state);
                 }
                 gdk::ffi::GDK_LEAVE_NOTIFY => {
                     let crossing = &mut (*event).crossing;
@@ -367,7 +492,7 @@ impl Offscreen {
                 }
                 _ => {
                     let press = &mut (*event).button;
-                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, gdk_state(modifiers));
+                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, state);
                 }
             }
             dispatch(event, false);
@@ -401,10 +526,112 @@ impl Offscreen {
         }
     }
 
-    /// Presses and releases `keystroke` in the view; false for a key GTK has no key value for.
-    fn send_key(&self, keystroke: &Keystroke) -> bool {
+    /// Pastes the clipboard's image into the page when it holds one, else runs WebKit's Paste editing command.
+    /// WebKitGTK before 2.54.1 hands a DOM paste event no clipboard image (`paste_events_lack_images`), so the image goes
+    /// in by script: a PNG file, with the clipboard's text beside it, in a paste event dispatched at the focused element
+    /// of the content frame (`paste_image_script`).
+    fn paste(self: &Rc<Self>) {
+        if !paste_events_lack_images() {
+            self.web.execute_editing_command("Paste");
+            return;
+        }
+        let clipboard = gtk::Clipboard::get(&gdk::Atom::intern("CLIPBOARD"));
+        let view = Rc::downgrade(self);
+        clipboard.request_contents(&gdk::Atom::intern("TARGETS"), move |clipboard, targets| {
+            let Some(this) = view.upgrade() else { return };
+            if !targets.targets_include_image(false) {
+                this.web.execute_editing_command("Paste");
+                return;
+            }
+            let text = targets.targets_include_text();
+            // The PNG bytes as the owner offers them (screenshot tools do): decoding them into a pixbuf and encoding
+            // them again would hold GPUI's main thread for a large image; another format goes through a pixbuf.
+            clipboard.request_contents(&gdk::Atom::intern("image/png"), move |clipboard, selection| {
+                let png = selection.data();
+                if !png.is_empty() {
+                    return paste_image(clipboard, view, png, text);
+                }
+                clipboard.request_image(move |clipboard, image| match image.and_then(|image| image.save_to_bufferv("png", &[]).ok()) {
+                    Some(png) => paste_image(clipboard, view, png, text),
+                    None => {
+                        if let Some(this) = view.upgrade() {
+                            this.web.execute_editing_command("Paste");
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    /// Holds the keys typed after a press until the page reports it (`PressOrder`): a press reaches WebKit through the
+    /// view's `button-press-event`, and the page reports it to the script message handler `PRESS_SCRIPT` posts to.
+    fn follow_press_reports(self: &Rc<Self>) {
+        let view = Rc::downgrade(self);
+        self.web.connect_button_press_event(move |_, event| {
+            // A double or a triple press follows a press of its own: the page sees no other `mousedown` for it.
+            if event.event_type() == gdk::EventType::ButtonPress
+                && let Some(view) = view.upgrade()
+            {
+                view.press_sent();
+            }
+            glib::Propagation::Proceed
+        });
+        let Some(content) = self.web.user_content_manager() else { return };
+        let view = Rc::downgrade(self);
+        content.connect_script_message_received(Some(press_order::PRESS_HANDLER), move |_, _| {
+            if let Some(view) = view.upgrade() {
+                let keys = view.order.borrow_mut().reported();
+                view.send_keys(keys);
+            }
+        });
+    }
+
+    /// A press went to WebKit: the keys typed after it wait for the page's report (`PressOrder`).
+    fn press_sent(self: &Rc<Self>) {
+        let press = self.order.borrow_mut().press();
+        let view = Rc::downgrade(self);
+        glib::timeout_add_local_once(press_order::PRESS_REPORT_TIMEOUT, move || {
+            let Some(view) = view.upgrade() else { return };
+            let keys = view.order.borrow_mut().timed_out(press);
+            view.send_keys(keys);
+        });
+    }
+
+    /// Sends the keys held behind a press, in order.
+    fn release_held_keys(self: &Rc<Self>) {
+        let keys = self.order.borrow_mut().release();
+        self.send_keys(keys);
+    }
+
+    /// Takes `keystroke` on `send_key`'s terms and sends it to the page now, or after the pending press's report
+    /// (`PressOrder`); false for a key the view does not take.
+    fn deliver(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
+        if !takes_key(keystroke, self.web.window().is_some()) {
+            return false;
+        }
+        let now = self.order.borrow_mut().key(keystroke.clone());
+        self.send_keys(now);
+        true
+    }
+
+    fn send_keys(self: &Rc<Self>, keystrokes: impl IntoIterator<Item = Keystroke>) {
+        for keystroke in keystrokes {
+            self.send_key(&keystroke);
+        }
+    }
+
+    /// Presses and releases `keystroke` in the view; false for a key GTK has no key value for, or while the view has no
+    /// GDK window. A paste key is not pressed while paste events lack images: it pastes (`paste`), as forwarded, Ctrl+V
+    /// pasted only through the workbench, the host page preventing its default and sending it back as `did-keydown`
+    /// (rscode#402). It is taken on the same terms as any other key, so the keys `pump_gtk` stops stay those GTK can name
+    /// in a realized view.
+    fn send_key(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
         let Some(keyval) = gdk_keyval(keystroke) else { return false };
         let Some(target) = self.web.window() else { return false };
+        if is_paste_key(keystroke) && paste_events_lack_images() {
+            self.paste();
+            return true;
+        }
         let keymap = gdk::Keymap::for_display(&target.display());
         let keycode = keymap.and_then(|keymap| keymap.entries_for_keyval(keyval).first().map(|key| key.keycode())).unwrap_or(0);
         for kind in [gdk::ffi::GDK_KEY_PRESS, gdk::ffi::GDK_KEY_RELEASE] {
@@ -436,6 +663,7 @@ unsafe fn dispatch(event: *mut gdk::ffi::GdkEvent, keyboard: bool) {
         gtk::ffi::gtk_main_do_event(event);
         gdk::ffi::gdk_event_free(event);
     }
+    pump::nudge_pump();
 }
 
 fn gdk_button(button: MouseButton) -> u32 {
@@ -445,6 +673,48 @@ fn gdk_button(button: MouseButton) -> u32 {
         MouseButton::Right => 3,
         MouseButton::Navigate(gpui::NavigationDirection::Back) => 8,
         MouseButton::Navigate(gpui::NavigationDirection::Forward) => 9,
+    }
+}
+
+/// A GPUI pointer event over a view, as `listen` hands it to GTK.
+#[derive(Clone, Copy)]
+enum Pointer {
+    Move { held: Option<MouseButton> },
+    Leave,
+    Down { button: MouseButton },
+    Up { button: MouseButton },
+}
+
+/// The synthetic GDK event that hands WebKitGTK one pointer event: its type, its `button` field (presses and releases)
+/// and its `state`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GdkPointer {
+    kind: gdk::ffi::GdkEventType,
+    button: u32,
+    state: u32,
+}
+
+/// WebKitGTK reads the pressed buttons of a move from its state (WebEventFactory.cpp `pressedMouseButtons`), so a move
+/// with a button held carries that button's mask, or a drag is a hover and selects nothing; a release's state, as X
+/// reports it, still holds the button being released. A press is always a plain GDK_BUTTON_PRESS: WebKitGTK counts
+/// double and triple clicks itself (WebKitWebViewBase.cpp `ClickCounter`), and a GDK_2BUTTON_PRESS handed over outside
+/// GDK's queue would be counted again on top of the press before it.
+fn gdk_pointer(pointer: Pointer, modifiers: gpui::Modifiers) -> GdkPointer {
+    let modifiers = gdk_state(modifiers);
+    let (kind, button, held) = match pointer {
+        Pointer::Move { held } => (gdk::ffi::GDK_MOTION_NOTIFY, 0, held.map_or(0, |button| gdk_button_mask(gdk_button(button)))),
+        Pointer::Leave => (gdk::ffi::GDK_LEAVE_NOTIFY, 0, 0),
+        Pointer::Down { button } => (gdk::ffi::GDK_BUTTON_PRESS, gdk_button(button), 0),
+        Pointer::Up { button } => (gdk::ffi::GDK_BUTTON_RELEASE, gdk_button(button), gdk_button_mask(gdk_button(button))),
+    };
+    GdkPointer { kind, button, state: modifiers | held }
+}
+
+/// GDK's state mask for a held `button` (1 to 5; the navigation buttons have none).
+fn gdk_button_mask(button: u32) -> u32 {
+    match button {
+        1..=5 => gdk::ffi::GDK_BUTTON1_MASK << (button - 1),
+        _ => 0,
     }
 }
 
@@ -490,12 +760,142 @@ fn gdk_keyval(keystroke: &Keystroke) -> Option<u32> {
     keyval_from_name(named)
 }
 
+/// Ctrl+V and Shift+Insert, the keys WebKitGTK pastes on.
+fn is_paste_key(keystroke: &Keystroke) -> bool {
+    (keystroke.modifiers == gpui::Modifiers::control() && keystroke.key == "v") || (keystroke.modifiers == gpui::Modifiers::shift() && keystroke.key == "insert")
+}
+
+/// Pastes `png`, and the clipboard's text when it offers some (`text`), into the page of `view` (`paste_image_script`).
+fn paste_image(clipboard: &gtk::Clipboard, view: std::rc::Weak<Offscreen>, png: Vec<u8>, text: bool) {
+    let run = move |text: Option<&str>| {
+        if let Some(this) = view.upgrade() {
+            this.web.evaluate_javascript(&paste_image_script(&png, text), None, None, None::<&gio::Cancellable>, |_| {});
+        }
+    };
+    if text {
+        clipboard.request_text(move |_, text| run(text));
+    } else {
+        run(None);
+    }
+}
+
+/// Whether the running WebKitGTK hands a DOM paste event no clipboard image (`lacks_image_paste`).
+fn paste_events_lack_images() -> bool {
+    // SAFETY: pure version queries.
+    let version = unsafe { (webkit2gtk::ffi::webkit_get_major_version(), webkit2gtk::ffi::webkit_get_minor_version(), webkit2gtk::ffi::webkit_get_micro_version()) };
+    lacks_image_paste(version)
+}
+
+/// WebKitGTK exposes the clipboard's files and images to a DOM paste event on Cocoa only until WebKit 321801@main
+/// (4b76c46), which reached WebKitGTK in 2.54.1 (a177813af8c8), not 2.54.0: before it a paste event in a WebKitGTK
+/// page never carries a clipboard image.
+fn lacks_image_paste(version: (u32, u32, u32)) -> bool {
+    version < (2, 54, 1)
+}
+
+/// The script, run in the host page, that pastes `png` as a file: a paste event, made in the realm of the content frame
+/// (`active-frame`, upstream's pre/index.html), dispatched at the element with the focus there, as a paste of an image
+/// copied in a browser would be.
+/// A browser's paste event carries the clipboard's image and text together and, unless the page cancels it, inserts the
+/// text; a script-made event has no default action, so the script inserts the text itself when the page left it (a
+/// LibreOffice Calc cell offers an image beside its text: a plain input still gets the text).
+fn paste_image_script(png: &[u8], text: Option<&str>) -> String {
+    let png = glib::base64_encode(png);
+    let text = text.map_or("null".to_owned(), |text| serde_json::to_string(text).expect("a string serializes"));
+    format!(
+        r#"(() => {{
+  const frame = document.getElementById('active-frame');
+  const w = frame ? frame.contentWindow : window;
+  let target = w.document.activeElement || w.document.body;
+  while (target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
+  const data = new w.DataTransfer();
+  data.items.add(new w.File([Uint8Array.from(w.atob('{png}'), c => c.charCodeAt(0))], 'image.png', {{ type: 'image/png' }}));
+  const text = {text};
+  if (text !== null) data.setData('text/plain', text);
+  const pasted = target.dispatchEvent(new w.ClipboardEvent('paste', {{ clipboardData: data, bubbles: true, cancelable: true, composed: true }}));
+  if (pasted && text !== null) w.document.execCommand('insertText', false, text);
+}})()"#
+    )
+}
+
 /// `gdk_keyval_from_name`, `None` for GDK_KEY_VoidSymbol.
 fn keyval_from_name(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
     // SAFETY: a pure lookup of a NUL-terminated name.
     let keyval = unsafe { gdk::ffi::gdk_keyval_from_name(name.as_ptr()) };
     (keyval != 0xff_ffff).then_some(keyval)
+}
+
+/// Runs `press` for a press over `hitboxes`, the view's, which GPUI then sees no more. No GPUI element keeps the focus
+/// after it, as a mousedown in upstream's iframe moves the DOM focus into it before anything else runs; webviewElement.ts
+/// only records that focus later, from the host page's `did-focus`. With a GPUI element still focused, the workbench's
+/// next render took the keyboard back (`update_webview_panels`) and the view had it again only once `did-focus` came,
+/// which the host page polls every 250 ms (index.html `trackFocus`): the caret showed late, never when the poll missed
+/// the short focus, and keys typed meanwhile went to the GPUI element.
+fn on_press(window: &mut Window, hitboxes: Rc<Vec<Hitbox>>, press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) {
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble || !hitboxes.iter().any(|hitbox| hitbox.is_hovered(window)) {
+            return;
+        }
+        window.blur(cx);
+        cx.stop_propagation();
+        press(event, window, cx);
+    });
+}
+
+#[cfg(test)]
+mod press_tests;
+
+/// `region` (device pixels) of `surface` as straight-alpha BGRA rows into `out`, and their stride, when `surface` is an
+/// ARGB32 image surface holding all of `region`: its rows are copied straight out, without the paint, the surface and
+/// the copy a cairo readback costs per upload. Else none, for `Offscreen::read` to paint it.
+fn read_image(surface: &gtk::cairo::Surface, region: Bounds<DevicePixels>, out: &mut Vec<u8>) -> Option<u32> {
+    let image = gtk::cairo::ImageSurface::try_from(surface.clone()).ok()?;
+    if image.format() != gtk::cairo::Format::ARgb32 {
+        return None;
+    }
+    let [x, y, width, height] = [region.origin.x.0, region.origin.y.0, region.size.width.0, region.size.height.0].map(|value| usize::try_from(value).ok());
+    let (x, y, width, height) = (x?, y?, width?, height?);
+    if width == 0 || height == 0 || x + width > usize::try_from(image.width()).ok()? || y + height > usize::try_from(image.height()).ok()? {
+        return None;
+    }
+    let stride = usize::try_from(image.stride()).ok()?;
+    let row = width * 4;
+    out.clear();
+    out.reserve(row * height);
+    image
+        .with_data(|data| {
+            for line in data.chunks_exact(stride).skip(y).take(height) {
+                out.extend_from_slice(&line[x * 4..x * 4 + row]);
+            }
+        })
+        .ok()?;
+    unpremultiply_bgra(out);
+    u32::try_from(row).ok()
+}
+
+/// Cairo's ARGB32 is BGRA in memory, premultiplied; GPUI's sprites take straight alpha. A lookup per channel instead
+/// of a division: `UNPREMULTIPLY[a][c]` is `c * 255 / a`, at most 255.
+fn unpremultiply_bgra(bytes: &mut [u8]) {
+    static UNPREMULTIPLY: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
+    let table = UNPREMULTIPLY.get_or_init(|| {
+        let mut table = Box::new([[0u8; 256]; 256]);
+        for (alpha, row) in table.iter_mut().enumerate().skip(1) {
+            for (channel, straight) in row.iter_mut().enumerate() {
+                *straight = (channel * 255 / alpha).min(255) as u8;
+            }
+        }
+        table
+    });
+    for pixel in bytes.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha != 0 && alpha != 255 {
+            let row = &table[usize::from(alpha)];
+            for channel in &mut pixel[..3] {
+                *channel = row[usize::from(*channel)];
+            }
+        }
+    }
 }
 
 /// `rect` without `hole`: up to four rects around it.
@@ -525,30 +925,67 @@ impl Native {
         let address = gio::InetSocketAddress::new(&gio::InetAddress::new_loopback(gio::SocketFamily::Ipv4), 0);
         let address = proxy.add_address(&address, gio::SocketType::Stream, gio::SocketProtocol::Tcp, None::<&glib::Object>).expect("a loopback port");
         let port = address.downcast::<gio::InetSocketAddress>().expect("an inet address").port();
-        let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, trusted_hosts: RefCell::default(), port });
+        let (proxy_token, proxy_auth) = proxy_credentials();
+        let state = Rc::new(ProxyState { resources: resources.clone(), context: context.clone(), certificate, tls, port, proxy_auth });
         proxy.connect_incoming(move |_, connection, _| {
             glib::MainContext::default().spawn_local(serve(connection.clone(), state.clone()));
             false
         });
         proxy.start();
         let mut settings = NetworkProxySettings::new(None, &[]);
-        settings.add_proxy_for_scheme("https", &format!("http://127.0.0.1:{port}"));
+        settings.add_proxy_for_scheme("https", &format!("http://rscode:{proxy_token}@127.0.0.1:{port}"));
         context.website_data_manager().expect("a context has a data manager").set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+        let host_resources = resources.clone();
+        context.register_uri_scheme(HOST_SCHEME, move |request| {
+            let path = request.path().map(|path| crate::uri::percent_decode(path.as_str())).unwrap_or_default();
+            let (status, headers, body) = host_resources.read_host_file(&path);
+            let length = body.len() as i64;
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(body));
+            let response = URISchemeResponse::new(&stream, length);
+            response.set_status(u32::from(status), Some(reason(status)));
+            if let Some((_, content_type)) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
+                response.set_content_type(content_type);
+            }
+            request.finish_with_response(&response);
+        });
+        let security = context.security_manager().expect("a context has a security manager");
+        security.register_uri_scheme_as_secure(HOST_SCHEME);
+        security.register_uri_scheme_as_cors_enabled(HOST_SCHEME);
         // HTTP_LOOPBACK_ONLY_RULES keep http to loopback.
-        context.security_manager().expect("a context has a security manager").register_uri_scheme_as_secure("http");
+        security.register_uri_scheme_as_secure("http");
 
         let content = UserContentManager::new();
         content.register_script_message_handler(MESSAGE_HANDLER);
+        content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+        content.register_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
+        content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
+
+        let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
+        // The host of the committed page: `uri()` names a requested page from the start of its load, while the old document
+        // still runs, so only `Committed` says which document is the one posting.
+        let origin = url::Url::parse(&url).expect("host page URL");
+        let committed = Rc::new(Cell::new(false));
+        web.connect_load_changed({
+            let committed = committed.clone();
+            move |web, event| {
+                if event == webkit2gtk::LoadEvent::Committed {
+                    committed.set(web.uri().is_some_and(|uri| is_host_page(&origin, &uri)));
+                }
+            }
+        });
         content.connect_script_message_received(Some(MESSAGE_HANDLER), move |_, result| {
+            // Only the host page talks to the workbench, not a site the top frame navigated to, as windows.rs checks the source.
+            // shortcut: WebKitGTK 2.x gives no sender frame, so a cross-origin subframe of the host page is not told apart; check the frame once the API has it.
+            if !committed.get() {
+                return;
+            }
             let Some(text) = result.js_value().map(|value| value.to_string()) else { return };
             resources.receive(&text);
         });
-        content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
-
-        let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.
         web.set_background_color(&gdk::RGBA::new(0., 0., 0., 0.));
         load_with_http_rules(&web, &content, url);
+        pump::nudge_pump();
         Native { view: Offscreen::new(web), content, proxy }
     }
 
@@ -557,21 +994,23 @@ impl Native {
     }
 
     pub(super) fn hide(&self) {
-        self.release_keyboard();
+        self.view.hide();
     }
 
-    /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives.
+    /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives; a paste takes the
+    /// clipboard's image when it holds one (`Offscreen::paste`).
     pub(super) fn edit_command(&self, command: &str) {
         let command = match command {
             "cut" => "Cut",
             "copy" => "Copy",
-            "paste" => "Paste",
+            "paste" => return self.view.paste(),
             "selectAll" => "SelectAll",
             "undo" => "Undo",
             "redo" => "Redo",
             _ => return,
         };
         self.view.web.execute_editing_command(command);
+        pump::nudge_pump();
     }
 
     /// Gives the view the keyboard, as a click into it does.
@@ -600,6 +1039,7 @@ impl Native {
 
     pub(super) fn evaluate(&self, script: &str) {
         self.view.web.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
+        pump::nudge_pump();
     }
 }
 
@@ -631,9 +1071,12 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
     }
 }
 
+mod press_order;
+
 impl Drop for Native {
     fn drop(&mut self) {
         self.content.unregister_script_message_handler(MESSAGE_HANDLER);
+        self.content.unregister_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
         self.release_keyboard();
         self.proxy.stop();
         self.proxy.close();
@@ -690,7 +1133,7 @@ pub fn gpui_x_window(window: &Window) -> Option<xlib::Window> {
 fn proxy_certificate() -> (gio::TlsCertificate, SslContext) {
     static PEM: OnceLock<(String, String)> = OnceLock::new();
     let (certificate, key) = PEM.get_or_init(|| {
-        let names = vec![format!("*.{HOST_SITE}"), format!("*.{RESOURCE_AUTHORITY}")];
+        let names = vec![format!("*.{RESOURCE_AUTHORITY}")];
         let certified = rcgen::generate_simple_self_signed(names).expect("a self-signed certificate");
         (certified.cert.pem(), certified.signing_key.serialize_pem())
     });
@@ -706,27 +1149,73 @@ struct ProxyState {
     context: WebContext,
     certificate: gio::TlsCertificate,
     tls: SslContext,
-    trusted_hosts: RefCell<HashSet<String>>,
     port: u16,
+    proxy_auth: String,
 }
 
-/// One proxy connection: `CONNECT host:port`, then the host page or resources over TLS, or a tunnel to another host.
+/// Per-proxy random token and its expected `Proxy-Authorization` header value, used when a transparent local proxy
+/// (e.g. corporate AV) rewrites the loopback client socket UID so `/proc/net/tcp` no longer matches ours.
+fn proxy_credentials() -> (String, String) {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the OS random source is readable");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("rscode:{token}")));
+    (token, header)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProxyAuth {
+    Allowed,
+    Challenge,
+    Denied,
+}
+
+fn authorize_proxy_client(own_connection: bool, provided: Option<&str>, expected: &str) -> ProxyAuth {
+    if own_connection {
+        return ProxyAuth::Allowed;
+    }
+    match provided {
+        Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()) => ProxyAuth::Allowed,
+        None => ProxyAuth::Challenge,
+        Some(_) => ProxyAuth::Denied,
+    }
+}
+
+/// One proxy connection: `CONNECT host:port`, then resources over TLS, or a tunnel to another host.
 async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
     let client = connection.remote_address().ok().and_then(|address| address.downcast::<gio::InetSocketAddress>().ok()).map(SocketAddr::from);
     let uid = std::fs::metadata("/proc/self").map(|metadata| metadata.uid());
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
-    // Any local user can reach a loopback port; only WebKit's network process, ours, gets an answer.
-    let (Some(SocketAddr::V4(client)), Ok(uid)) = (client, uid) else { return };
-    if !is_own_connection(&table, client, state.port, uid) {
-        return;
-    }
+    let own_connection = match (client, uid) {
+        (Some(SocketAddr::V4(client)), Ok(uid)) => is_own_connection(&table, client, state.port, uid),
+        _ => false,
+    };
     let Ok(stream) = connection.clone().into_async_read_write() else { return };
     let mut stream = BufReader::new(stream);
     let Some(head) = read_head(&mut stream).await else { return };
+    let output = connection.output_stream();
+    // Any local user can reach a loopback port; accept our own UID directly, or fall back to Proxy-Authorization
+    // when a transparent loopback proxy (e.g. corporate AV) owns the client socket under another UID.
+    match authorize_proxy_client(own_connection, head.proxy_authorization.as_deref(), &state.proxy_auth) {
+        ProxyAuth::Allowed => {}
+        ProxyAuth::Challenge => {
+            let _ = output
+                .write_all_future(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"rscode\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    glib::Priority::DEFAULT,
+                )
+                .await;
+            return;
+        }
+        ProxyAuth::Denied => return,
+    }
     let Some(target) = head.line.strip_prefix("CONNECT ").and_then(|rest| rest.split(' ').next()).map(str::to_string) else { return };
     let host = target.rsplit_once(':').map_or(target.as_str(), |(host, _)| host).to_ascii_lowercase();
-    let output = connection.output_stream();
-    if !is_subdomain(&host, HOST_SITE) && !is_subdomain(&host, RESOURCE_AUTHORITY) {
+    if !is_subdomain(&host, RESOURCE_AUTHORITY) {
         let Ok(upstream) = gio::SocketClient::new().connect_to_host_future(&target, 443).await else {
             let _ = output.write_all_future(b"HTTP/1.1 502 Bad Gateway\r\n\r\n", glib::Priority::DEFAULT).await;
             return;
@@ -740,9 +1229,10 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
         futures::future::select(up, down).await;
         return;
     }
-    if state.trusted_hosts.borrow_mut().insert(host.clone()) {
-        state.context.allow_tls_certificate_for_host(&state.certificate, &host);
-    }
+    // On every CONNECT, never once per host: WebKit sends the trust to the network process it has now and a network
+    // process it launches again (after one exits) starts without it, so a host trusted once stays trusted only if every
+    // tunnel to it asks again. Asked once per host, every load after a relaunch failed with "Unacceptable TLS certificate".
+    state.context.allow_tls_certificate_for_host(&state.certificate, &host);
     if output.write_all_future(b"HTTP/1.1 200 Connection Established\r\n\r\n", glib::Priority::DEFAULT).await.is_err() {
         return;
     }
@@ -770,28 +1260,38 @@ async fn serve(connection: gio::SocketConnection, state: Rc<ProxyState>) {
 struct Head {
     line: String,
     range: Option<String>,
+    proxy_authorization: Option<String>,
 }
 
-/// A request line and its headers, of which the `Range` one is kept; `None` once the connection closed.
+const MAX_LINE_BYTES: usize = 8192;
+
+/// A request line and its headers, of which `Range` and `Proxy-Authorization` are kept; `None` once the connection closed or exceeded bounds.
 async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Head> {
     let line = read_line(reader).await?;
     let mut range = None;
-    loop {
+    let mut proxy_authorization = None;
+    for _ in 0..64 {
         let header = read_line(reader).await?;
         if header.is_empty() {
-            return Some(Head { line, range });
+            return Some(Head { line, range, proxy_authorization });
         }
-        if let Some((_, value)) = header.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("range")) {
-            range = Some(value.trim().to_string());
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("proxy-authorization") {
+                proxy_authorization = Some(value.trim().to_string());
+            }
         }
     }
+    None
 }
 
-/// A line without its line break; `None` once the connection closed.
+/// A line without its line break; `None` once the connection closed or exceeded `MAX_LINE_BYTES`.
 async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = String::new();
-    match reader.read_line(&mut line).await {
+    match reader.take((MAX_LINE_BYTES + 1) as u64).read_line(&mut line).await {
         Ok(0) | Err(_) => None,
+        Ok(n) if n > MAX_LINE_BYTES => None,
         Ok(_) => Some(line.trim_end().to_string()),
     }
 }
@@ -802,7 +1302,7 @@ async fn answer(state: &ProxyState, host: &str, head: &Head) -> Response {
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else { return (405, Vec::new(), Vec::new()) };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (sender, receiver) = oneshot::channel();
-    state.resources.serve(host, &crate::uri::percent_decode(path), &crate::uri::percent_decode(query), head.range.clone(), move |response| {
+    state.resources.serve("https", host, &crate::uri::percent_decode(path), &crate::uri::percent_decode(query), head.range.clone(), move |response| {
         let _ = sender.send(response);
     });
     // The workbench dropped the read without an answer.
@@ -825,7 +1325,44 @@ fn is_own_connection(table: &str, client: SocketAddrV4, proxy_port: u16, uid: u3
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use super::is_own_connection;
+    use gpui::{Modifiers, MouseButton};
+    use gtk::gdk;
+
+    use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, unpremultiply_bgra};
+
+    #[test]
+    fn unpremultiply_matches_the_division_for_every_alpha_and_channel() {
+        for alpha in 0..=255u32 {
+            let mut bytes: Vec<u8> = (0..=255u8).flat_map(|channel| [channel, channel, channel, alpha as u8]).collect();
+            unpremultiply_bgra(&mut bytes);
+            for (channel, pixel) in bytes.chunks_exact(4).enumerate() {
+                let expected = if alpha == 0 || alpha == 255 { channel as u32 } else { (channel as u32 * 255 / alpha).min(255) };
+                assert_eq!(pixel, [expected as u8, expected as u8, expected as u8, alpha as u8], "alpha {alpha}, channel {channel}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_image_copies_the_region_rows_as_straight_alpha() {
+        use gpui::{Bounds, DevicePixels, point, size};
+        let mut image = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 5, 4).unwrap();
+        let stride = image.stride() as usize;
+        {
+            let mut data = image.data().unwrap();
+            for y in 0..4 {
+                for x in 0..5 {
+                    let at = y * stride + x * 4;
+                    data[at..at + 4].copy_from_slice(&[(10 * y + x) as u8, 1, 2, if x == 3 { 128 } else { 255 }]);
+                }
+            }
+        }
+        let region = Bounds::new(point(DevicePixels(2), DevicePixels(1)), size(DevicePixels(2), DevicePixels(2)));
+        let mut out = vec![9; 3];
+        assert_eq!(read_image(&image, region, &mut out), Some(8));
+        assert_eq!(out, [12, 1, 2, 255, 25, 1, 3, 128, 22, 1, 2, 255, 45, 1, 3, 128]);
+        let outside = Bounds::new(point(DevicePixels(4), DevicePixels(3)), size(DevicePixels(2), DevicePixels(1)));
+        assert_eq!(read_image(&image, outside, &mut out), None);
+    }
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, last), port)
@@ -839,6 +1376,42 @@ mod tests {
         assert!(!is_own_connection(table, loopback(1, 0xD431), 0xA2F1, 1000));
     }
 
+    fn keystroke(modifiers: gpui::Modifiers, key: &str) -> gpui::Keystroke {
+        gpui::Keystroke { modifiers, key: key.into(), key_char: None }
+    }
+
+    #[test]
+    fn image_paste_into_paste_events_starts_at_webkitgtk_2_54_1() {
+        assert!(super::lacks_image_paste((2, 52, 6)));
+        assert!(super::lacks_image_paste((2, 54, 0)));
+        assert!(!super::lacks_image_paste((2, 54, 1)));
+        assert!(!super::lacks_image_paste((2, 56, 0)));
+    }
+
+    /// rscode#402: a paste key never goes back to WebKit as a key, which pastes only through the keymap.
+    #[test]
+    fn paste_keys_run_the_paste_command_while_paste_events_lack_images() {
+        assert!(super::is_paste_key(&keystroke(gpui::Modifiers::control(), "v")));
+        assert!(super::is_paste_key(&keystroke(gpui::Modifiers::shift(), "insert")));
+        assert!(!super::is_paste_key(&keystroke(gpui::Modifiers::none(), "v")));
+        assert!(!super::is_paste_key(&keystroke(gpui::Modifiers::control(), "c")));
+        // `Offscreen::send_key` pastes only for a key GTK names, as it presses any other: a view takes a paste key on the
+        // same terms as the rest.
+        assert!(super::gdk_keyval(&keystroke(gpui::Modifiers::control(), "v")).is_some());
+        assert!(super::gdk_keyval(&keystroke(gpui::Modifiers::shift(), "insert")).is_some());
+    }
+
+    /// A clipboard image beside text (a LibreOffice Calc cell) pastes both, as a browser's paste event carries them,
+    /// and the page that leaves the event still gets the text: a script-made event inserts nothing by itself.
+    #[test]
+    fn an_image_paste_carries_the_clipboard_text_and_inserts_it_when_the_page_leaves_it() {
+        let script = super::paste_image_script(b"png", Some("a\"b"));
+        assert!(script.contains(r#"const text = "a\"b";"#), "{script}");
+        assert!(script.contains("data.setData('text/plain', text)"));
+        assert!(script.contains("if (pasted && text !== null) w.document.execCommand('insertText', false, text)"));
+        assert!(super::paste_image_script(b"png", None).contains("const text = null;"));
+    }
+
     /// Another user binds 127.0.0.2 on the proxy's port: the proxy's accepted socket, ours, then shows the same ports
     /// reversed.
     #[test]
@@ -846,5 +1419,53 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0200007F:A2F0 0100007F:A2F0 01 00000000:00000000 00:00000000 00000000  1001        0 123 1\n   1: 0100007F:A2F0 0200007F:A2F0 01 00000000:00000000 00:00000000 00000000  1000        0 124 1\n";
         assert!(!is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1000));
         assert!(is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1001));
+    }
+
+    #[test]
+    fn proxy_auth_falls_back_to_token_when_uid_does_not_match() {
+        let (_token, expected) = proxy_credentials();
+        assert_eq!(authorize_proxy_client(true, None, &expected), ProxyAuth::Allowed);
+        assert_eq!(authorize_proxy_client(false, None, &expected), ProxyAuth::Challenge);
+        assert_eq!(authorize_proxy_client(false, Some("Basic wrong"), &expected), ProxyAuth::Denied);
+        assert_eq!(authorize_proxy_client(false, Some(&expected), &expected), ProxyAuth::Allowed);
+    }
+
+    /// rscode#864: two chat panels, a click into the second one: the first gives up the keyboard, and a view of another
+    /// window or one without the keyboard is left alone.
+    #[gpui::test]
+    fn a_view_taking_the_keyboard_takes_it_from_the_others_of_its_window(cx: &mut gpui::TestAppContext) {
+        let [window, other]: [gpui::AnyWindowHandle; 2] = std::array::from_fn(|_| cx.add_window(|_, _| gpui::Empty).into());
+        let view = |window, keyboard| OffscreenState { window, keyboard, ..OffscreenState::default() };
+        let taker = view(Some(window), true);
+        assert!(view(Some(window), true).loses_keyboard_to(&taker));
+        assert!(!view(Some(window), false).loses_keyboard_to(&taker));
+        assert!(!view(Some(other), true).loses_keyboard_to(&taker));
+        assert!(!view(None, true).loses_keyboard_to(&view(None, true)), "views not placed yet share no window");
+    }
+
+    /// A drag selects text only if WebKitGTK sees the button held: each move with it down carries its mask (rscode#401).
+    #[test]
+    fn a_move_with_a_button_held_carries_its_mask() {
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        assert_eq!(gdk_pointer(Pointer::Move { held: Some(MouseButton::Left) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_BUTTON1_MASK });
+        assert_eq!(gdk_pointer(Pointer::Move { held: Some(MouseButton::Right) }, shift), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_BUTTON3_MASK | gdk::ffi::GDK_SHIFT_MASK });
+        assert_eq!(gdk_pointer(Pointer::Move { held: None }, shift), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_SHIFT_MASK });
+    }
+
+    /// As X reports a release: its state still holds the button being released.
+    #[test]
+    fn a_release_holds_the_released_button_in_its_state() {
+        assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 1, state: gdk::ffi::GDK_BUTTON1_MASK });
+        assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Navigate(gpui::NavigationDirection::Back) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 8, state: 0 });
+    }
+
+    /// GTK's report of the view's size plays no part: under client-side decorations it never matched the size given.
+    #[test]
+    fn a_view_is_resized_only_when_the_size_it_is_given_changes() {
+        let mut given = None;
+        assert!(super::resize_to(&mut given, (803, 931)), "the first size");
+        assert!(!super::resize_to(&mut given, (803, 931)), "the same size again");
+        assert!(super::resize_to(&mut given, (803, 900)));
+        assert_eq!(given, Some((803, 900)));
     }
 }
